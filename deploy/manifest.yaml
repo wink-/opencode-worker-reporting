@@ -1,0 +1,12 @@
+version: 1
+project: opencode-worker-reporting
+# Target definitions only. NEVER put passwords, tokens, keys, or live data here.
+targets:
+  opencode-plugin:
+    host: null
+    method: manual
+    healthcheck: null
+    requires_approval: true
+rollback:
+  method: redeploy_previous_tag
+  notes: "Copy the previous plugin files back into the OpenCode local plugin directory and reload."

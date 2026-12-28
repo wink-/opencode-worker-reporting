@@ -1,0 +1,15 @@
+{
+  "name": "opencode-worker-reporting",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode V2 server plugin: registered worker assignments, worker_report tool, delivery receipts and shadow/active watchdog",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "build": "bun build src/index.ts --target=bun --no-bundle --outfile=/tmp/opencode/worker-reporting-build.js",
+    "load": "bash scripts/isolated-load.sh"
+  }
+}

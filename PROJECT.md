@@ -1,0 +1,50 @@
+---
+type: Project
+title: "opencode-worker-reporting"
+description: "OpenCode V2 server plugin: assignment registry, worker_report tool, durable receipts, shadow/active watchdog and status"
+tags: [project, opencode, plugin, reporting, orchestration]
+x-lab-owner: "Oracle"
+x-lab-stage: evaluated
+x-lab-target: "opencode-plugin"
+x-lab-victory: "34 Bun tests/228 expects pass, build and isolated OpenCode 2.6.7 load active; worker_report routes registered assignments, receipts track inbox enqueued/delivered/cancelled monotonically, shadow/active watchdog and status behave, and eval/evaluate.sh passes"
+x-lab-created: "2026-12-28T02:15:00Z"
+x-lab-updated: "2026-12-28T02:14:39Z"
+---
+
+# opencode-worker-reporting
+
+OpenCode V2 server plugin: shared worker assignment registry, `worker_report` and `worker_report_status` tools, delivery receipts, and a shadow/active watchdog.
+
+## Purpose
+
+Make persistent worker reporting reliable: register (coordinator, worker, title, deadline) before dispatch, let workers report through a tool that derives caller and target, track delivery receipts from inbox events, and nudge/escalate missing reports with dedupe and safe persistence.
+
+## Scope
+
+- `index.ts`, `src/logic.ts`, `src/index.ts` — plugin state store, validation, tools, watchdog, stream loop.
+- `src/logic.test.ts`, `src/index.test.ts` — 34 tests with mocked server contexts and temp state.
+- `scripts/isolated-load.sh` — disposable OpenCode server load check.
+- Shared JSON state schema matching `~/lab/bin/worker-session`.
+
+## Victory criteria
+
+- `bun test` 34 pass / 228 expects; `bun build` success.
+- Isolated OpenCode 2.6.7 server lists `opencode.worker-reporting` active.
+- Live shadow/active reporting verified: worker_report receipt delivered, active nudge recovers a silent worker.
+- `lab eval opencode-worker-reporting` PASS.
+
+## Non-goals
+
+- Does not wake failed/interrupted workers; coordinator owns recovery.
+- Does not store raw report text; only hash/length/receipt metadata.
+- No public release/tag yet.
+
+## Evaluation plan
+
+- Objective: `scripts/test.sh` (bun test) + `scripts/isolated-load.sh` + OKF docs validation.
+- Judgment: `eval/criteria.md`.
+- Promotion target and deploy owner: `opencode-plugin` (manual/package install).
+
+## Stage history
+
+- 2026-12-28: Created workspace from hardened archive plugin commit 70b111a; live local active (`shadow:false`, `graceMs:30000`); evaluated.

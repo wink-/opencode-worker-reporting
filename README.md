@@ -1,0 +1,96 @@
+# opencode-worker-reporting
+
+OpenCode V2 server plugin + shared assignment registry for persistent worker reporting.
+
+Replaces the earlier `worker-watch` prototype (which was never activated live) with an
+assignment/receipt design:
+
+- `~/lab/bin/worker-session` registers an assignment `(coordinator session ID, worker session ID,
+  title, deadline)` in a shared JSON state file **before** dispatching a prompt. One open
+  assignment per worker is enforced; `worker-session assign` registers reassignments for an existing
+  persistent worker session.
+- The plugin exposes a `worker_report` tool. The tool derives the caller session ID from the tool
+  runtime context and the coordinator from the registry — workers do not pass a target. The report is
+  sent to the coordinator with `delivery: "queue"` and `metadata.workerReport` (assignment ID, worker
+  session ID, text hash), and a receipt is recorded. Identical retries are idempotent; different
+  content after a completed report is refused; unknown/expired assignments are refused.
+- Delivery receipts are tracked separately from acceptance and **monotonic**:
+  `unknown → enqueued → delivered` and `enqueued → cancelled`; `delivered` and `cancelled` are
+  terminal, so out-of-order/late `enqueued` or `cancelled` events cannot downgrade a delivered
+  report (cancellation can flip an undelivered report to `delivery_failed` with one coordinator
+  alert). Receipts are buffered so an event arriving before the tool call returns still matches and
+  carries `deliveredAt`. Duplicate inbox events are deduped when seq/id/created is present.
+- Watchdog (event stream + sweep):
+  - on `session.execution.succeeded` for an open assignment: schedule grace; at grace send at most
+    `maxNudges` nudges to the worker (telling it to use `worker_report`), then one deduped coordinator
+    alert (`max_nudges_exceeded`); failed nudge records `failedSends`/`lastError` and sends one
+    `nudge_failed` alert;
+  - on `session.execution.failed` / `interrupted`: no auto-wake; assignment becomes
+    `run_failed` / `run_interrupted` and one coordinator alert is recorded;
+  - deadline sweep expires overdue `open` assignments once and sends one `deadline_expired` alert;
+  - reload reconciliation: startup sweep loads persisted state and expires overdue assignments;
+  - event stream failure is recorded in health (`connected`, `lastEventAt`, `lastErrorAt`,
+    `errorCount`, sanitized `lastError`) and reconnects after `reconnectMs`.
+- **Hardening from adversarial review:** `allowedCoordinators` is enforced on new sends, idempotent
+  receipt lookups, and all autonomous alerts/nudges; multiple open assignments never select an
+  arbitrary assignment for nudging (logged plus one deduped coordinator repair alert); grace timers
+  are cleared on terminal transitions; execution/inbox dedupe keys avoid collapsing events without
+  seq/id; a post-send state-write failure returns `persisted:false`, keeps an in-memory receipt so an
+  identical retry does not resend, and retries persistence; nudge/alert sends use safe persistence.
+- **Shadow mode is the default** (`shadow: true`): `worker_report` still sends explicitly and records
+  receipts, but autonomous nudges/alerts are only logged (`shadow_would_*`), never sent. Set
+  `shadow: false` only after a live shadow pilot and explicit approval.
+- `worker_report_status` tool returns sanitized assignment/receipt/overdue/stream-health/failed-send
+  data for the calling coordinator or worker (no report text; only hash length/hash-derived receipt
+  metadata).
+
+## Options
+
+| Option | Type | Default | Meaning |
+|---|---|---|---|
+| `allowedCoordinators` | `string[]` | required | Non-empty allowlist of coordinator session IDs accepted from assignments. |
+| `statePath` | `string` | `~/.local/state/opencode/worker-reporting/state.json` | Shared JSON state file (same path `worker-session` uses via `WORKER_REPORT_STATE`). |
+| `graceMs` | `number` | `15000` | Wait after worker run end before nudging; also wait after nudge before escalation. |
+| `maxNudges` | `number` | `1` | Maximum nudges per open assignment before coordinator escalation. |
+| `sweepMs` | `number` | `5000` | Deadline sweep interval. |
+| `reconnectMs` | `number` | `5000` | Event-stream reconnect delay after stream end/error. |
+| `maxReportChars` | `number` | `20000` | Reject reports larger than this. |
+| `shadow` | `boolean` | `true` | Suppress autonomous nudges/alerts (logs only); explicit `worker_report` still sends. |
+
+Invalid/missing options, unavailable plugin APIs, or a malformed existing state file make setup fail
+closed. Unknown options are rejected.
+
+## State file
+
+JSON, version 1, `assignments` keyed by assignment ID (`wa_<ms>_<random>`). Shared with
+`~/lab/bin/worker-session` (Python stdlib); both sides write atomically via temp file + rename.
+Reports themselves are **not** stored; only a SHA-256 hash, length, timestamps, inbox ID and delivery
+status are persisted. Errors are sanitized/truncated and common secret patterns redacted.
+
+## Tests and verification
+
+```bash
+bun test                              # 34 unit/integration tests
+bun build src/index.ts --target=bun --no-bundle --outfile=/tmp/opencode/worker-reporting-build.js
+bash scripts/isolated-load.sh         # temp OpenCode server; checks /api/plugin active
+```
+
+Unit tests use mocked plugin contexts/event streams and temporary state files, covering:
+validation/state errors, worker_report acceptance/idempotency/refusal/delivery failure, receipt
+events and cancellation alerts, grace/nudge/escalation/no-loop, report-before/after-grace
+suppression, duplicate end events, failed/interrupted no auto-wake, two-worker isolation, deadline
+sweep, shadow mode, reload reconciliation, status filtering/overdue/failed sends, and stream failure
+reconnect/health.
+
+## Limits
+
+- Single state file; concurrency is serialized inside the plugin with atomic writes, but external
+  writers (`worker-session`) are not locked against simultaneous plugin writes (registration happens
+  before dispatch; state is small). Treat the file as lab-local durable state, not a database.
+- Report attribution is exact for registered assignments (via `worker_report`), avoiding the old
+  "any coordinator message clears everyone" flaw. Legacy direct `session.prompt` reports are not
+  accepted as receipts; workers are told to use `worker_report` and fall back to a blocked report.
+- Stuck runs without an execution end event are covered only by the assignment deadline sweep, not
+  by a liveness probe.
+- No raw report text is stored in status/logs; the plugin still sends the report text to the
+  registered coordinator as the worker's message.

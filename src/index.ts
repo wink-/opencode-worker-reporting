@@ -1,0 +1,726 @@
+import { Plugin } from "@opencode/plugin"
+import { homedir } from "node:os"
+import { join } from "node:path"
+import {
+  acceptReportAttempt,
+  addEscalation,
+  buildAlertText,
+  buildNudgeText,
+  buildStatusSummary,
+  finalizeReportAccepted,
+  findAssignmentByReportInbox,
+  hasEscalation,
+  hashText,
+  isOpen,
+  openAssignmentsForWorker,
+  readState,
+  recordFailedSend,
+  recordInboxStatus,
+  sanitizeError,
+  transitionDeliveryStatus,
+  validateOptions,
+  writeState,
+  type Assignment,
+  type ExecutionEventLike,
+  type InboxEventLike,
+  type ReportDeliveryStatus,
+  type ReportingOptions,
+  type ReportingState,
+  type StreamHealth,
+} from "./logic"
+
+type SessionPromptInput = {
+  sessionID: string
+  text: string
+  delivery?: "queue" | "steer"
+  metadata?: Record<string, unknown>
+  id?: string | null
+}
+
+type Ctx = {
+  options?: unknown
+  event?: {
+    subscribe(options?: { types?: string[]; signal?: AbortSignal }): AsyncIterable<unknown>
+  }
+  session?: {
+    prompt(input: SessionPromptInput): Promise<unknown>
+  }
+  tool?: {
+    transform(callback: (editor: { add(tool: any): void }) => void): Promise<{ dispose?: () => void | Promise<void> }>
+  }
+}
+
+type Logger = (line: string, fields?: Record<string, unknown>) => void
+
+function makeLogger(): Logger {
+  return (line, fields) => {
+    const parts = ["[worker-reporting]", line]
+    if (fields) {
+      for (const [k, v] of Object.entries(fields)) {
+        const rendered =
+          typeof v === "string"
+            ? sanitizeError(v)
+            : typeof v === "number" || typeof v === "boolean"
+              ? String(v)
+              : "redacted"
+        parts.push(`${k}=${rendered}`)
+      }
+    }
+    console.error(parts.join(" "))
+  }
+}
+
+const EXEC_SUCCEEDED = "session.execution.succeeded"
+const EXEC_FAILED = "session.execution.failed"
+const EXEC_INTERRUPTED = "session.execution.interrupted"
+const EXEC_EVENT_TYPES = [EXEC_SUCCEEDED, EXEC_FAILED, EXEC_INTERRUPTED]
+const INBOX_EVENT_TYPES = ["session.inbox.enqueued", "session.inbox.delivered", "session.inbox.cancelled"]
+
+function extractInboxID(response: unknown): string | undefined {
+  const r = response as any
+  if (typeof r?.id === "string" && r.id) return r.id
+  if (typeof r?.data?.id === "string" && r.data.id) return r.data.id
+  return undefined
+}
+
+function eventType(event: unknown): string | null {
+  if (!event || typeof event !== "object") return null
+  const t = (event as { type?: unknown }).type
+  return typeof t === "string" ? t : null
+}
+
+function sessionIDFromEvent(event: unknown): string | null {
+  const data = (event as { data?: { sessionID?: unknown } } | null)?.data
+  return data && typeof data.sessionID === "string" && data.sessionID.trim() ? data.sessionID : null
+}
+
+function inboxIDFromEvent(event: unknown): string | null {
+  const data = (event as { data?: { inboxID?: unknown } } | null)?.data
+  return data && typeof data.inboxID === "string" && data.inboxID ? data.inboxID : null
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    ;(timer as any).unref?.()
+  })
+}
+
+export default Plugin.define({
+  id: "opencode.worker-reporting",
+  async setup(ctx) {
+    const context = ctx as unknown as Ctx
+    const defaultStatePath = join(homedir(), ".local", "state", "opencode", "worker-reporting", "state.json")
+    const validation = validateOptions(context.options ?? {}, defaultStatePath)
+    if (!validation.ok) {
+      throw new Error(`worker-reporting options: ${validation.errors.join("; ")}`)
+    }
+    const options: ReportingOptions = validation.options
+    const log = makeLogger()
+
+    if (!context.event?.subscribe) throw new Error("worker-reporting: ctx.event.subscribe is unavailable")
+    if (!context.session?.prompt) throw new Error("worker-reporting: ctx.session.prompt is unavailable")
+    if (!context.tool?.transform) throw new Error("worker-reporting: ctx.tool.transform is unavailable")
+    if (!options.allowedCoordinators.length) throw new Error("worker-reporting: no allowed coordinators")
+
+    // Fail closed at startup if the shared state file exists but is malformed.
+    try {
+      readState(options.statePath)
+    } catch (error) {
+      throw new Error(`worker-reporting: invalid state: ${sanitizeError(error)}`)
+    }
+
+    const controller = new AbortController()
+    const graceTimers = new Map<string, ReturnType<typeof setTimeout>>()
+    const seenEndKeys = new Set<string>()
+    const recentInboxStatus = new Map<string, ReportDeliveryStatus>()
+    let sweepTimer: ReturnType<typeof setInterval> | undefined
+    let toolRegistration: { dispose?: () => void | Promise<void> } | undefined
+
+    const streamHealth: StreamHealth = {
+      connected: false,
+      startedAt: Date.now(),
+      lastEventAt: null,
+      lastErrorAt: null,
+      errorCount: 0,
+      lastError: null,
+    }
+
+    const shadowProgress = new Map<string, number>()
+    const memoryEscalations = new Set<string>()
+    const unpersistedReceipts = new Map<
+      string,
+      { assignmentID: string; inboxID: string | null; deliveryStatus: ReportDeliveryStatus }
+    >()
+    const seenInboxKeys = new Set<string>()
+
+    let stateQueue: Promise<unknown> = Promise.resolve()
+    function serialize<T>(fn: () => T | Promise<T>): Promise<T> {
+      const run = stateQueue.then(fn, fn)
+      stateQueue = run.then(
+        () => undefined,
+        () => undefined,
+      )
+      return run
+    }
+
+    function readStateSafe(): ReportingState {
+      return readState(options.statePath)
+    }
+
+    function persistStateSafe(state: ReportingState, now: number, context: string): boolean {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          writeState(options.statePath, state, now)
+          return true
+        } catch (error) {
+          if (attempt === 1) {
+            log("state_write_failed", { context, error: sanitizeError(error) })
+            return false
+          }
+        }
+      }
+      return false
+    }
+
+    function coordinatorAllowed(assignment: Assignment): boolean {
+      return options.allowedCoordinators.includes(assignment.coordinatorSessionID)
+    }
+
+    function recordDisallowedCoordinator(state: ReportingState, assignment: Assignment, now: number, context: string) {
+      if (coordinatorAllowed(assignment)) return false
+      log("coordinator_not_allowed", {
+        assignment: assignment.id,
+        worker: assignment.workerSessionID,
+        context,
+      })
+      if (addEscalation(assignment, "coordinator_not_allowed", false, now, "coordinator not in allowedCoordinators")) {
+        assignment.updatedAt = now
+        persistStateSafe(state, now, "coordinator_not_allowed")
+      }
+      return true
+    }
+
+    function clearGraceTimer(assignmentID: string) {
+      const timer = graceTimers.get(assignmentID)
+      if (timer) clearTimeout(timer)
+      graceTimers.delete(assignmentID)
+    }
+
+    function scheduleGrace(assignmentID: string, delayMs: number) {
+      clearGraceTimer(assignmentID)
+      const timer = setTimeout(() => {
+        graceTimers.delete(assignmentID)
+        void handleGrace(assignmentID).catch((error) => log("grace_error", { assignment: assignmentID, error: sanitizeError(error) }))
+      }, delayMs)
+      ;(timer as any).unref?.()
+      graceTimers.set(assignmentID, timer)
+    }
+
+    async function sendCoordinatorAlertLocked(
+      state: ReportingState,
+      assignment: Assignment,
+      reason: string,
+      detail: string | undefined,
+      now: number,
+    ): Promise<void> {
+      const memoryKey = `${assignment.id}:${reason}`
+      if (hasEscalation(assignment, reason) || memoryEscalations.has(memoryKey)) return
+      if (!coordinatorAllowed(assignment)) {
+        recordDisallowedCoordinator(state, assignment, now, "alert")
+        return
+      }
+      if (options.shadow) {
+        log("shadow_would_alert", { assignment: assignment.id, worker: assignment.workerSessionID, reason })
+        return
+      }
+      const text = buildAlertText(assignment, reason, detail)
+      try {
+        await context.session!.prompt({
+          sessionID: assignment.coordinatorSessionID,
+          text,
+          delivery: "queue",
+          metadata: { workerReporting: { assignmentID: assignment.id, reason } },
+        })
+        memoryEscalations.add(memoryKey)
+        addEscalation(assignment, reason, true, now)
+        log("alert_sent", { assignment: assignment.id, worker: assignment.workerSessionID, reason })
+      } catch (error) {
+        const msg = sanitizeError(error)
+        memoryEscalations.add(memoryKey)
+        addEscalation(assignment, reason, false, now, msg)
+        recordFailedSend(assignment, msg, now)
+        log("alert_failed", { assignment: assignment.id, worker: assignment.workerSessionID, reason, error: msg })
+      }
+      assignment.updatedAt = now
+      persistStateSafe(state, now, `alert:${reason}`)
+    }
+
+    async function handleGrace(assignmentID: string): Promise<void> {
+      await serialize(async () => {
+        const state = readStateSafe()
+        const assignment = state.assignments[assignmentID]
+        if (!assignment || !isOpen(assignment)) return
+        const now = Date.now()
+        if (recordDisallowedCoordinator(state, assignment, now, "nudge")) return
+        if (options.shadow) {
+          const simulated = Math.max(assignment.nudgesSent, shadowProgress.get(assignment.id) ?? 0)
+          const action = simulated < options.maxNudges ? "nudge" : "escalate"
+          log("shadow_would_" + action, {
+            assignment: assignment.id,
+            worker: assignment.workerSessionID,
+            nudgesSent: simulated,
+          })
+          if (action === "nudge") {
+            shadowProgress.set(assignment.id, simulated + 1)
+            scheduleGrace(assignment.id, options.graceMs)
+          }
+          return
+        }
+        if (assignment.nudgesSent < options.maxNudges) {
+          try {
+            await context.session!.prompt({
+              sessionID: assignment.workerSessionID,
+              text: buildNudgeText(assignment),
+              delivery: "queue",
+              metadata: { workerReporting: { assignmentID: assignment.id, kind: "nudge" } },
+            })
+            assignment.nudgesSent += 1
+            assignment.lastNudgeAt = now
+            assignment.updatedAt = now
+            const persisted = persistStateSafe(state, now, "nudge")
+            log("nudge_sent", { assignment: assignment.id, worker: assignment.workerSessionID, nudge: assignment.nudgesSent })
+            if (persisted) scheduleGrace(assignment.id, options.graceMs)
+          } catch (error) {
+            const msg = sanitizeError(error)
+            recordFailedSend(assignment, msg, now)
+            assignment.updatedAt = now
+            persistStateSafe(state, now, "nudge_failed")
+            log("nudge_failed", { assignment: assignment.id, worker: assignment.workerSessionID, error: msg })
+            await sendCoordinatorAlertLocked(state, assignment, "nudge_failed", msg, now)
+          }
+        } else {
+          await sendCoordinatorAlertLocked(state, assignment, "max_nudges_exceeded", undefined, now)
+        }
+      })
+    }
+
+    async function sweep(): Promise<void> {
+      await serialize(async () => {
+        const state = readStateSafe()
+        const now = Date.now()
+        let changed = false
+        for (const assignment of Object.values(state.assignments)) {
+          if (assignment.status !== "open" || assignment.deadlineAt > now) continue
+          assignment.status = "expired"
+          assignment.updatedAt = now
+          changed = true
+          clearGraceTimer(assignment.id)
+          shadowProgress.delete(assignment.id)
+          log("assignment_expired", { assignment: assignment.id, worker: assignment.workerSessionID })
+          if (options.shadow) {
+            log("shadow_would_alert", { assignment: assignment.id, worker: assignment.workerSessionID, reason: "deadline_expired" })
+          } else if (recordDisallowedCoordinator(state, assignment, now, "deadline_expired")) {
+            // recorded local blocked escalation; no outbound alert
+          } else {
+            await sendCoordinatorAlertLocked(state, assignment, "deadline_expired", undefined, now)
+          }
+        }
+        if (changed) persistStateSafe(state, now, "sweep")
+      })
+    }
+
+    async function handleInboxEvent(status: ReportDeliveryStatus, event: InboxEventLike): Promise<void> {
+      const data = event.data
+      const sid = data?.sessionID
+      const inboxID = inboxIDFromEvent(event)
+      if (!sid || !inboxID) return
+      const seq = event.durable?.seq
+      const keyParts = typeof seq === "number" || typeof seq === "string" ? String(seq) : event.id ?? event.created
+      if (keyParts !== undefined) {
+        const dedupeKey = `${event.type}:${sid}:${inboxID}:${String(keyParts)}`
+        if (seenInboxKeys.has(dedupeKey)) return
+        seenInboxKeys.add(dedupeKey)
+        if (seenInboxKeys.size > 2000) {
+          const oldest = seenInboxKeys.values().next().value
+          if (typeof oldest === "string") seenInboxKeys.delete(oldest)
+        }
+      }
+      const bufferKey = `${sid}:${inboxID}`
+      const previousBuffered = recentInboxStatus.get(bufferKey) ?? "unknown"
+      const nextBuffered = transitionDeliveryStatus(previousBuffered, status)
+      if (nextBuffered) {
+        recentInboxStatus.set(bufferKey, nextBuffered)
+        for (const entry of unpersistedReceipts.values()) {
+          if (entry.inboxID === inboxID) {
+            const merged = transitionDeliveryStatus(entry.deliveryStatus, nextBuffered)
+            if (merged) entry.deliveryStatus = merged
+          }
+        }
+        if (recentInboxStatus.size > 2000) {
+          const oldest = recentInboxStatus.keys().next().value
+          if (typeof oldest === "string") recentInboxStatus.delete(oldest)
+        }
+      }
+      await serialize(async () => {
+        const state = readStateSafe()
+        const assignment = findAssignmentByReportInbox(state, sid, inboxID)
+        if (!assignment) return
+        const now = Date.now()
+        if (!recordInboxStatus(assignment, inboxID, status, now)) return
+        if (status === "cancelled" && assignment.status === "delivery_failed") {
+          clearGraceTimer(assignment.id)
+        }
+        persistStateSafe(state, now, `receipt:${status}`)
+        log("receipt_updated", { assignment: assignment.id, inbox: inboxID, status })
+        if (status === "cancelled" && assignment.status === "delivery_failed") {
+          await sendCoordinatorAlertLocked(state, assignment, "report_delivery_cancelled", undefined, now)
+        }
+      })
+    }
+
+    async function handleExecutionEvent(type: string, event: ExecutionEventLike): Promise<void> {
+      const workerSessionID = event.data?.sessionID
+      if (typeof workerSessionID !== "string" || !workerSessionID) return
+      const seq = event.durable?.seq
+      const eventKeyParts =
+        typeof seq === "number" || typeof seq === "string" ? String(seq) : (event.id ?? event.created)
+      const eventKey =
+        eventKeyParts !== undefined ? `${type}:${workerSessionID}:${String(eventKeyParts)}` : null
+      if (eventKey) {
+        if (seenEndKeys.has(eventKey)) return
+        seenEndKeys.add(eventKey)
+        if (seenEndKeys.size > 2000) {
+          const oldest = seenEndKeys.values().next().value
+          if (typeof oldest === "string") seenEndKeys.delete(oldest)
+        }
+      }
+
+      await serialize(async () => {
+        const state = readStateSafe()
+        const open = openAssignmentsForWorker(state, workerSessionID)
+        if (open.length === 0) return
+        const now = Date.now()
+        if (open.length > 1) {
+          log("multiple_open_assignments", {
+            worker: workerSessionID,
+            count: open.length,
+            assignments: open.map((a) => a.id).join(","),
+          })
+          await sendCoordinatorAlertLocked(
+            state,
+            open[0],
+            "multiple_open_assignments",
+            `open assignments: ${open.map((a) => a.id).join(", ")}`,
+            now,
+          )
+          return
+        }
+        const assignment = open[0]
+        if (recordDisallowedCoordinator(state, assignment, now, "run_end")) return
+        if (type === EXEC_SUCCEEDED) {
+          assignment.lastRun = { outcome: "succeeded", at: now }
+          assignment.updatedAt = now
+          persistStateSafe(state, now, "run_end")
+          log("run_end_observed", { assignment: assignment.id, worker: workerSessionID })
+          if (options.shadow) {
+            // Let the grace path log the single simulated nudge, then simulated escalation.
+            scheduleGrace(assignment.id, options.graceMs)
+            return
+          }
+          scheduleGrace(assignment.id, options.graceMs)
+        } else {
+          const outcome = type === EXEC_FAILED ? "failed" : "interrupted"
+          const reason = outcome === "failed" ? "run_failed" : "run_interrupted"
+          assignment.lastRun = { outcome, at: now }
+          assignment.status = reason
+          assignment.updatedAt = now
+          clearGraceTimer(assignment.id)
+          shadowProgress.delete(assignment.id)
+          persistStateSafe(state, now, reason)
+          log("run_ended_unreported", { assignment: assignment.id, worker: workerSessionID, reason })
+          if (options.shadow) {
+            log("shadow_would_alert", { assignment: assignment.id, worker: workerSessionID, reason })
+            return
+          }
+          await sendCoordinatorAlertLocked(state, assignment, reason, undefined, now)
+        }
+      })
+    }
+
+    async function handleEvent(raw: unknown): Promise<void> {
+      const type = eventType(raw)
+      if (!type) return
+      if (type === "session.inbox.enqueued" || type === "session.inbox.delivered" || type === "session.inbox.cancelled") {
+        const status: ReportDeliveryStatus = type === "session.inbox.delivered" ? "delivered" : type === "session.inbox.cancelled" ? "cancelled" : "enqueued"
+        await handleInboxEvent(status, raw as InboxEventLike)
+        return
+      }
+      if (type === EXEC_SUCCEEDED || type === EXEC_FAILED || type === EXEC_INTERRUPTED) {
+        await handleExecutionEvent(type, raw as ExecutionEventLike)
+      }
+    }
+
+    async function streamLoop(): Promise<void> {
+      while (!controller.signal.aborted) {
+        try {
+          streamHealth.connected = true
+          log("stream_connected", {})
+          const iterator = context.event!.subscribe({
+            types: [...EXEC_EVENT_TYPES, ...INBOX_EVENT_TYPES],
+            signal: controller.signal,
+          })
+          for await (const raw of iterator) {
+            streamHealth.connected = true
+            streamHealth.lastEventAt = Date.now()
+            try {
+              await handleEvent(raw)
+            } catch (error) {
+              log("event_handler_error", { error: sanitizeError(error) })
+            }
+          }
+          if (!controller.signal.aborted) {
+            streamHealth.connected = false
+            streamHealth.errorCount += 1
+            streamHealth.lastErrorAt = Date.now()
+            streamHealth.lastError = "stream_ended"
+            log("stream_ended", {})
+          }
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            streamHealth.connected = false
+            streamHealth.errorCount += 1
+            streamHealth.lastErrorAt = Date.now()
+            streamHealth.lastError = sanitizeError(error)
+            log("stream_error", { error: streamHealth.lastError })
+          }
+        }
+        if (!controller.signal.aborted) await delay(options.reconnectMs)
+      }
+    }
+
+    async function registerTools() {
+      const registration = await context.tool!.transform((editor) => {
+        editor.add({
+          name: "worker_report",
+          description:
+            "Send the calling persistent worker's final Assignment report to the coordinator registered for its open assignment. Derives caller and target from the registry; no target argument.",
+          options: { codemode: true },
+          input: {
+            type: "object",
+            properties: {
+              text: { type: "string", description: "Full Assignment report text (Assignment/Status/Question protocol)" },
+            },
+            required: ["text"],
+            additionalProperties: false,
+          },
+          execute: async (input: any, toolContext: any) => {
+            const caller = typeof toolContext?.sessionID === "string" ? toolContext.sessionID : null
+            if (!caller) return { content: "worker_report refused: no calling session in tool context" }
+            const text = input?.text
+            if (typeof text !== "string" || !text.trim()) return { content: "worker_report refused: report text is required" }
+            if (text.length > options.maxReportChars) {
+              return { content: `worker_report refused: report exceeds ${options.maxReportChars} characters` }
+            }
+            return await serialize(async () => {
+              let state: ReportingState
+              try {
+                state = readStateSafe()
+              } catch (error) {
+                log("state_error", { error: sanitizeError(error) })
+                return { content: "worker_report refused: state unavailable" }
+              }
+              const textHash = hashText(text)
+              const cacheKey = `${caller}:${textHash}`
+              // Recover a receipt whose prompt succeeded but whose state write failed.
+              const pending = unpersistedReceipts.get(cacheKey)
+              if (pending) {
+                const cachedAssignment = state.assignments[pending.assignmentID]
+                if (cachedAssignment && isOpen(cachedAssignment)) {
+                  const buffered = pending.inboxID
+                    ? recentInboxStatus.get(`${cachedAssignment.coordinatorSessionID}:${pending.inboxID}`)
+                    : undefined
+                  const mergedStatus = buffered
+                    ? (transitionDeliveryStatus(pending.deliveryStatus, buffered) ?? pending.deliveryStatus)
+                    : pending.deliveryStatus
+                  finalizeReportAccepted(
+                    state,
+                    cachedAssignment,
+                    text,
+                    pending.inboxID ?? undefined,
+                    Date.now(),
+                    mergedStatus,
+                  )
+                  clearGraceTimer(cachedAssignment.id)
+                  shadowProgress.delete(cachedAssignment.id)
+                  const persisted = persistStateSafe(state, Date.now(), "report_recovery")
+                  if (persisted) unpersistedReceipts.delete(cacheKey)
+                  return {
+                    content: JSON.stringify({
+                      ok: true,
+                      idempotent: true,
+                      assignmentID: cachedAssignment.id,
+                      inboxID: pending.inboxID,
+                      deliveryStatus: cachedAssignment.report?.deliveryStatus ?? "unknown",
+                      persisted,
+                    }),
+                  }
+                }
+                unpersistedReceipts.delete(cacheKey)
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    idempotent: true,
+                    assignmentID: pending.assignmentID,
+                    inboxID: pending.inboxID,
+                    deliveryStatus: pending.deliveryStatus,
+                    persisted: false,
+                  }),
+                }
+              }
+              const attempt = acceptReportAttempt(state, caller, text, options.maxReportChars)
+              if (attempt.kind === "error") {
+                log("report_refused", { worker: caller, reason: attempt.error })
+                return { content: `worker_report refused: ${attempt.error}` }
+              }
+              if (!options.allowedCoordinators.includes(attempt.assignment.coordinatorSessionID)) {
+                log("report_refused", {
+                  assignment: attempt.assignment.id,
+                  worker: caller,
+                  reason: "coordinator_not_allowed",
+                })
+                return { content: "worker_report refused: registered coordinator is not in allowedCoordinators" }
+              }
+              if (attempt.kind === "idempotent") {
+                const report = attempt.assignment.report
+                log("report_idempotent", { assignment: attempt.assignment.id, worker: caller })
+                return {
+                  content: JSON.stringify({
+                    ok: true,
+                    idempotent: true,
+                    assignmentID: attempt.assignment.id,
+                    inboxID: report?.inboxID ?? null,
+                    deliveryStatus: report?.deliveryStatus ?? "unknown",
+                  }),
+                }
+              }
+              const assignment = attempt.assignment
+              const now = Date.now()
+              let response: unknown
+              try {
+                response = await context.session!.prompt({
+                  sessionID: assignment.coordinatorSessionID,
+                  text,
+                  delivery: "queue",
+                  metadata: {
+                    workerReport: {
+                      assignmentID: assignment.id,
+                      workerSessionID: caller,
+                      hash: textHash,
+                    },
+                  },
+                })
+              } catch (error) {
+                const msg = sanitizeError(error)
+                recordFailedSend(assignment, msg, now)
+                persistStateSafe(state, now, "report_send_failed")
+                log("report_send_failed", { assignment: assignment.id, worker: caller, error: msg })
+                return { content: `worker_report failed: coordinator delivery failed (${msg}); assignment remains open` }
+              }
+              const inboxID = extractInboxID(response)
+              const buffered = inboxID
+                ? recentInboxStatus.get(`${assignment.coordinatorSessionID}:${inboxID}`)
+                : undefined
+              finalizeReportAccepted(state, assignment, text, inboxID, now, buffered)
+              clearGraceTimer(assignment.id)
+              shadowProgress.delete(assignment.id)
+              const persisted = persistStateSafe(state, now, "report")
+              if (!persisted) {
+                unpersistedReceipts.set(cacheKey, {
+                  assignmentID: assignment.id,
+                  inboxID: inboxID ?? null,
+                  deliveryStatus: assignment.report?.deliveryStatus ?? "unknown",
+                })
+              }
+              log("report_accepted", {
+                assignment: assignment.id,
+                worker: caller,
+                inboxID: inboxID ?? "unknown",
+                delivery: assignment.report?.deliveryStatus ?? "unknown",
+                persisted,
+              })
+              return {
+                content: JSON.stringify({
+                  ok: true,
+                  assignmentID: assignment.id,
+                  inboxID: inboxID ?? null,
+                  deliveryStatus: assignment.report?.deliveryStatus ?? "unknown",
+                  persisted,
+                }),
+              }
+            })
+          },
+        })
+        editor.add({
+          name: "worker_report_status",
+          description:
+            "Show registered worker assignments, report delivery receipts, overdue/failed sends and event stream health. Caller sees assignments where it is coordinator or worker.",
+          options: { codemode: true },
+          input: {
+            type: "object",
+            properties: {
+              includeTerminal: { type: "boolean", description: "Include reported/expired/failed assignments (default true)" },
+            },
+            additionalProperties: false,
+          },
+          execute: async (input: any, toolContext: any) => {
+            const caller = typeof toolContext?.sessionID === "string" ? toolContext.sessionID : null
+            try {
+              const state = readStateSafe()
+              const summary = buildStatusSummary(
+                state,
+                caller,
+                options,
+                { ...streamHealth },
+                Date.now(),
+                input?.includeTerminal !== false,
+              )
+              return { content: JSON.stringify(summary, null, 2) }
+            } catch (error) {
+              log("status_error", { error: sanitizeError(error) })
+              return { content: "worker_report_status refused: state unavailable" }
+            }
+          },
+        })
+      })
+      toolRegistration = registration
+    }
+
+    await registerTools()
+    sweepTimer = setInterval(() => {
+      void sweep().catch((error) => log("sweep_error", { error: sanitizeError(error) }))
+    }, options.sweepMs)
+    ;(sweepTimer as any).unref?.()
+    void sweep().catch((error) => log("sweep_error", { error: sanitizeError(error) }))
+    void streamLoop().catch((error) => log("stream_loop_error", { error: sanitizeError(error) }))
+
+    log("active", {
+      shadow: options.shadow,
+      coordinators: options.allowedCoordinators.length,
+      graceMs: options.graceMs,
+      maxNudges: options.maxNudges,
+      sweepMs: options.sweepMs,
+    })
+
+    return async () => {
+      controller.abort()
+      if (sweepTimer) clearInterval(sweepTimer)
+      for (const timer of graceTimers.values()) clearTimeout(timer)
+      graceTimers.clear()
+      shadowProgress.clear()
+      try {
+        await toolRegistration?.dispose?.()
+      } catch {}
+    }
+  },
+})

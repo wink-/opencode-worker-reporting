@@ -1,0 +1,14 @@
+project: opencode-worker-reporting
+command: bash eval/evaluate.sh
+time_utc: 2026-12-28T02:14:39Z
+exit_code: 0
+---- output ----
+bun test v1.4.5 (a7733435c)
+
+ 34 pass
+ 0 fail
+ 228 expect() calls
+Ran 34 tests across 2 files. [975.00ms]
+PASS: isolated OpenCode server lists opencode.worker-reporting active
+okf_check: 3 markdown file(s), 1 concept(s), 0 error(s), 0 warning(s)
+PASS: objective evaluation

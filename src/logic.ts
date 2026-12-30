@@ -376,6 +376,19 @@ export function hasEscalation(assignment: Assignment, reason: string): boolean {
   return assignment.escalations.some((e) => e.reason === reason)
 }
 
+export const REPORT_DELIVERY_CANCELLED = "report_delivery_cancelled"
+
+// A cancelled, undelivered report owes the coordinator exactly one cancellation alert. True when the
+// assignment records the cancellation but no alert attempt (sent or failed) is on record, which is
+// the only state from which no later inbox event can raise the alert (the receipt is terminal).
+export function needsCancellationAlert(assignment: Assignment): boolean {
+  return (
+    assignment.status === "delivery_failed" &&
+    assignment.report?.deliveryStatus === "cancelled" &&
+    !hasEscalation(assignment, REPORT_DELIVERY_CANCELLED)
+  )
+}
+
 export function buildNudgeText(assignment: Assignment): string {
   return [
     `[worker-reporting] Assignment ${assignment.id} has no accepted report yet.`,

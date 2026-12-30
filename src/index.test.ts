@@ -3,6 +3,7 @@ import { chmodSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
+  buildAlertText,
   emptyState,
   hashText,
   readState,
@@ -407,6 +408,332 @@ describe("worker_report tool", () => {
     expect(recovered.status).toBe("reported")
     expect(recovered.report?.deliveryStatus).toBe("delivered")
     expect(recovered.report?.deliveredAt).toBeDefined()
+  })
+})
+
+describe("cancellation buffered before worker_report returns", () => {
+  const INBOX = "inbox_early"
+  const FAR_FUTURE = 4102444800000 // fixed so alert text is comparable across harnesses
+  const CANCEL_ALERT = "report_delivery_cancelled"
+  const cancelAlerts = (h: { prompts: any[] }) => h.prompts.filter((p) => p.metadata?.workerReporting?.reason === CANCEL_ALERT)
+  const inboxEvent = (type: string, seq: number, inboxID = INBOX) => ({ type, data: { sessionID: "ses_coord", inboxID }, durable: { seq } })
+
+  // Drives the real plugin handlers in the buffered ordering: while the report prompt is still in
+  // flight (no receipt exists yet), the server publishes an inbox event for the report's own inbox
+  // ID. The stream loop handles events one at a time and each handler waits for the lock the report
+  // holds, so exactly one event can be buffered before finalization; anything pushed afterwards is
+  // applied through the post-receipt path once the receipt exists.
+  async function startBuffered(
+    events: string[],
+    opts: { options?: Record<string, unknown>; otherPrompt?: (input: any, prompts: any[]) => Promise<any> } = {},
+  ) {
+    let first = true
+    const h = track(
+      await startHarness({
+        options: opts.options,
+        assignments: [makeAssignment({ deadlineAt: FAR_FUTURE })],
+        promptImpl: async (input, prompts) => {
+          if (first && input.metadata?.workerReport) {
+            first = false
+            events.forEach((type, i) => h.stream.push(inboxEvent(type, 700 + i)))
+            await sleep(8)
+            return { id: INBOX, sessionID: "ses_coord" }
+          }
+          if (opts.otherPrompt) return opts.otherPrompt(input, prompts)
+          return { id: `inbox_${prompts.length}`, sessionID: input.sessionID }
+        },
+      }),
+    )
+    return h
+  }
+
+  test("a buffered cancellation finalizes delivery_failed and alerts the coordinator exactly once", async () => {
+    const h = await startBuffered(["session.inbox.cancelled"])
+    const tool = h.tools.get("worker_report")
+    const res = JSON.parse((await tool.execute({ text: REPORT }, { sessionID: "ses_worker" })).content)
+    expect(res).toMatchObject({ ok: true, assignmentID: "wa_1", inboxID: INBOX, deliveryStatus: "cancelled", persisted: true })
+    const a = readState(h.statePath).assignments.wa_1
+    expect(a.status).toBe("delivery_failed")
+    expect(a.report?.deliveryStatus).toBe("cancelled")
+    // The alert is part of finalization: it has been sent before the tool returns.
+    const sent = cancelAlerts(h)
+    expect(sent.length).toBe(1)
+    expect(sent[0].sessionID).toBe("ses_coord")
+    expect(sent[0].delivery).toBe("queue")
+    expect(sent[0].metadata.workerReporting).toEqual({ assignmentID: "wa_1", reason: CANCEL_ALERT })
+    expect(sent[0].text).toBe(buildAlertText(a, CANCEL_ALERT))
+    expect(a.escalations).toEqual([{ reason: CANCEL_ALERT, at: expect.any(Number), sent: true }])
+    // The inbox handler queued behind worker_report finds the receipt already cancelled and must not alert again.
+    await sleep(25)
+    expect(cancelAlerts(h).length).toBe(1)
+    // Neither a redelivered duplicate nor a late fresh cancelled/delivered event may re-alert or change the receipt.
+    h.stream.push(inboxEvent("session.inbox.cancelled", 701))
+    h.stream.push(inboxEvent("session.inbox.cancelled", 800))
+    h.stream.push(inboxEvent("session.inbox.delivered", 801))
+    await sleep(25)
+    expect(cancelAlerts(h).length).toBe(1)
+    const after = readState(h.statePath).assignments.wa_1
+    expect(after.status).toBe("delivery_failed")
+    expect(after.report?.deliveryStatus).toBe("cancelled")
+    expect(after.report?.deliveredAt).toBeUndefined()
+    expect(after.escalations.length).toBe(1)
+    // An identical retry is idempotent: no resend of the report and no second alert.
+    const retry = JSON.parse((await tool.execute({ text: REPORT }, { sessionID: "ses_worker" })).content)
+    expect(retry).toMatchObject({ ok: true, idempotent: true, inboxID: INBOX, deliveryStatus: "cancelled" })
+    expect(h.prompts.length).toBe(2) // the report + one alert
+    const status = JSON.parse((await h.tools.get("worker_report_status").execute({}, { sessionID: "ses_coord" })).content)
+    expect(status.assignments[0]).toMatchObject({ id: "wa_1", status: "delivery_failed", report: { deliveryStatus: "cancelled" } })
+    expect(status.assignments[0].escalations.map((e: any) => e.reason)).toEqual([CANCEL_ALERT])
+  })
+
+  test("the buffered-cancellation alert is identical to the post-receipt cancellation alert", async () => {
+    const buffered = await startBuffered(["session.inbox.cancelled"])
+    expect(JSON.parse((await buffered.tools.get("worker_report").execute({ text: REPORT }, { sessionID: "ses_worker" })).content).deliveryStatus).toBe("cancelled")
+    const late = track(await startHarness({ assignments: [makeAssignment({ deadlineAt: FAR_FUTURE })] }))
+    const res = JSON.parse((await late.tools.get("worker_report").execute({ text: REPORT }, { sessionID: "ses_worker" })).content)
+    late.stream.push(inboxEvent("session.inbox.cancelled", 900, res.inboxID))
+    await sleep(25)
+    const [fromBuffered] = cancelAlerts(buffered)
+    const [fromReceipt] = cancelAlerts(late)
+    expect(fromReceipt).toBeDefined()
+    expect(fromBuffered.text).toBe(fromReceipt.text)
+    expect(fromBuffered.text).toContain(`reason=${CANCEL_ALERT}`)
+    expect(fromBuffered.text).toContain("status=delivery_failed")
+    expect(fromBuffered.sessionID).toBe(fromReceipt.sessionID)
+    expect(fromBuffered.delivery).toBe(fromReceipt.delivery)
+    expect(fromBuffered.metadata).toEqual(fromReceipt.metadata)
+    expect(cancelAlerts(buffered).length).toBe(1)
+    expect(cancelAlerts(late).length).toBe(1)
+  })
+
+  test("a buffered delivery stays delivered through a late cancellation: reported, no alert", async () => {
+    const h = await startBuffered(["session.inbox.delivered"])
+    const res = JSON.parse((await h.tools.get("worker_report").execute({ text: REPORT }, { sessionID: "ses_worker" })).content)
+    expect(res.deliveryStatus).toBe("delivered")
+    await sleep(25)
+    let a = readState(h.statePath).assignments.wa_1
+    expect(a.status).toBe("reported")
+    expect(a.report?.deliveryStatus).toBe("delivered")
+    expect(a.report?.deliveredAt).toBeDefined()
+    expect(a.escalations).toEqual([])
+    expect(cancelAlerts(h).length).toBe(0)
+    // A cancellation observed after the receipt exists cannot flip a delivered (terminal) report either.
+    h.stream.push(inboxEvent("session.inbox.cancelled", 710))
+    await sleep(25)
+    a = readState(h.statePath).assignments.wa_1
+    expect(a.status).toBe("reported")
+    expect(a.report?.deliveryStatus).toBe("delivered")
+    expect(cancelAlerts(h).length).toBe(0)
+    expect(h.prompts.length).toBe(1)
+  })
+
+  test("enqueued buffered during the prompt, cancelled after the receipt: one alert via the receipt path", async () => {
+    const h = await startBuffered(["session.inbox.enqueued"])
+    const res = JSON.parse((await h.tools.get("worker_report").execute({ text: REPORT }, { sessionID: "ses_worker" })).content)
+    expect(res.deliveryStatus).toBe("enqueued")
+    expect(readState(h.statePath).assignments.wa_1.status).toBe("reported")
+    expect(cancelAlerts(h).length).toBe(0)
+    await sleep(20)
+    h.stream.push(inboxEvent("session.inbox.cancelled", 710))
+    await sleep(25)
+    expect(cancelAlerts(h).length).toBe(1)
+    expect(readState(h.statePath).assignments.wa_1.status).toBe("delivery_failed")
+  })
+
+  test("shadow mode logs the buffered-cancellation alert instead of sending it", async () => {
+    const h = await startBuffered(["session.inbox.cancelled"], { options: { shadow: true } })
+    const res = JSON.parse((await h.tools.get("worker_report").execute({ text: REPORT }, { sessionID: "ses_worker" })).content)
+    expect(res).toMatchObject({ ok: true, deliveryStatus: "cancelled", persisted: true })
+    await sleep(25)
+    expect(h.prompts.length).toBe(1) // only the explicit report
+    expect(cancelAlerts(h).length).toBe(0)
+    expect(h.logs.filter((l) => l.includes("shadow_would_alert") && l.includes(`reason=${CANCEL_ALERT}`)).length).toBe(1)
+    const a = readState(h.statePath).assignments.wa_1
+    expect(a.status).toBe("delivery_failed")
+    expect(a.escalations).toEqual([])
+  })
+
+  test("a failing buffered-cancellation alert never fails the report; recorded as unsent, not retried", async () => {
+    const h = await startBuffered(["session.inbox.cancelled"], {
+      otherPrompt: async () => {
+        throw new Error("coordinator inbox closed token=secret")
+      },
+    })
+    const res = JSON.parse((await h.tools.get("worker_report").execute({ text: REPORT }, { sessionID: "ses_worker" })).content)
+    expect(res).toMatchObject({ ok: true, deliveryStatus: "cancelled", persisted: true })
+    const a = readState(h.statePath).assignments.wa_1
+    expect(a.status).toBe("delivery_failed")
+    expect(a.failedSends).toBe(1)
+    expect(a.lastError).not.toContain("secret")
+    expect(a.escalations).toEqual([{ reason: CANCEL_ALERT, at: expect.any(Number), sent: false, detail: a.lastError }])
+    expect(h.logs.some((l) => l.includes("alert_failed") && l.includes(`reason=${CANCEL_ALERT}`))).toBe(true)
+    await sleep(25)
+    expect(cancelAlerts(h).length).toBe(1) // one attempt
+    expect(h.prompts.length).toBe(2)
+  })
+
+  test("cancellation arriving while the receipt is unpersisted alerts once on the recovery retry", async () => {
+    const h = await startBuffered(["session.inbox.enqueued"])
+    const tool = h.tools.get("worker_report")
+    chmodSync(h.dir, 0o500)
+    let first
+    try {
+      first = JSON.parse((await tool.execute({ text: REPORT }, { sessionID: "ses_worker" })).content)
+    } finally {
+      chmodSync(h.dir, 0o700)
+    }
+    expect(first).toMatchObject({ ok: true, persisted: false, inboxID: INBOX, deliveryStatus: "enqueued" })
+    expect(cancelAlerts(h).length).toBe(0)
+    // No receipt on disk yet: the cancellation is buffered and merged into the in-memory receipt only.
+    h.stream.push(inboxEvent("session.inbox.cancelled", 720))
+    await sleep(20)
+    expect(cancelAlerts(h).length).toBe(0)
+    const second = JSON.parse((await tool.execute({ text: REPORT }, { sessionID: "ses_worker" })).content)
+    expect(second).toMatchObject({ ok: true, idempotent: true, persisted: true, inboxID: INBOX, deliveryStatus: "cancelled" })
+    const a = readState(h.statePath).assignments.wa_1
+    expect(a.status).toBe("delivery_failed")
+    expect(a.report?.deliveryStatus).toBe("cancelled")
+    expect(cancelAlerts(h).length).toBe(1)
+    expect(h.prompts.length).toBe(2) // the report was not resent; one alert
+    await sleep(20)
+    expect(cancelAlerts(h).length).toBe(1)
+  })
+
+  test("cancellation buffered at an unpersisted first attempt alerts once; the retry does not re-alert", async () => {
+    const h = await startBuffered(["session.inbox.cancelled"])
+    const tool = h.tools.get("worker_report")
+    chmodSync(h.dir, 0o500)
+    let first
+    try {
+      first = JSON.parse((await tool.execute({ text: REPORT }, { sessionID: "ses_worker" })).content)
+    } finally {
+      chmodSync(h.dir, 0o700)
+    }
+    expect(first).toMatchObject({ ok: true, persisted: false, inboxID: INBOX, deliveryStatus: "cancelled" })
+    expect(cancelAlerts(h).length).toBe(1)
+    const second = JSON.parse((await tool.execute({ text: REPORT }, { sessionID: "ses_worker" })).content)
+    expect(second).toMatchObject({ ok: true, idempotent: true, persisted: true, deliveryStatus: "cancelled" })
+    expect(h.prompts.length).toBe(2) // the report was not resent; no second alert
+    expect(readState(h.statePath).assignments.wa_1.status).toBe("delivery_failed")
+    // The retry restores the alert record that the failed state write dropped, without resending:
+    // the record keeps the original attempt time while the assignment's updatedAt stays monotonic.
+    const restored = readState(h.statePath).assignments.wa_1
+    expect(restored.escalations).toEqual([{ reason: CANCEL_ALERT, at: expect.any(Number), sent: true }])
+    expect(restored.escalations[0].at).toBeLessThan(restored.report!.acceptedAt)
+    expect(restored.updatedAt).toBeGreaterThanOrEqual(restored.report!.acceptedAt)
+    expect(h.logs.filter((l) => l.includes("alert_record_restored") && l.includes(`reason=${CANCEL_ALERT}`)).length).toBe(1)
+  })
+
+  test("allowedCoordinators: a disallowed coordinator is refused before any send, so nothing is buffered or alerted", async () => {
+    const h = await startBuffered(["session.inbox.cancelled"], { options: { allowedCoordinators: ["ses_other"] } })
+    const res = await h.tools.get("worker_report").execute({ text: REPORT }, { sessionID: "ses_worker" })
+    expect(res.content).toContain("refused")
+    expect(res.content).toContain("allowedCoordinators")
+    expect(h.prompts.length).toBe(0)
+    const a = readState(h.statePath).assignments.wa_1
+    expect(a.status).toBe("open")
+    expect(a.report).toBeUndefined()
+  })
+
+  test("a buffered cancellation ends the assignment: no nudge or escalation follows from the watchdog", async () => {
+    const h = await startBuffered(["session.inbox.cancelled"], { options: { graceMs: 60 } })
+    h.stream.push({ type: "session.execution.succeeded", data: { sessionID: "ses_worker" }, durable: { seq: 730 } })
+    await sleep(5)
+    await h.tools.get("worker_report").execute({ text: REPORT }, { sessionID: "ses_worker" })
+    await sleep(150)
+    const a = readState(h.statePath).assignments.wa_1
+    expect(a.status).toBe("delivery_failed")
+    expect(a.nudgesSent).toBe(0)
+    expect(h.prompts.filter((p) => p.sessionID === "ses_worker").length).toBe(0)
+    expect(h.prompts.filter((p) => p.metadata?.workerReporting?.reason === "max_nudges_exceeded").length).toBe(0)
+    expect(cancelAlerts(h).length).toBe(1)
+    expect(h.prompts.length).toBe(2)
+  })
+})
+
+describe("cancellation alert reconciliation (sweep)", () => {
+  const CANCEL_ALERT = "report_delivery_cancelled"
+  const cancelAlerts = (h: { prompts: any[] }) => h.prompts.filter((p) => p.metadata?.workerReporting?.reason === CANCEL_ALERT)
+  const receipt = (inboxID: string, deliveryStatus: "cancelled" | "delivered" = "cancelled"): Assignment["report"] => ({
+    hash: "abc",
+    length: 3,
+    acceptedAt: 1,
+    inboxID,
+    deliveryStatus,
+    updatedAt: 1,
+  })
+
+  test("the sweep alerts once for delivery_failed assignments whose cancellation alert was never recorded", async () => {
+    const missed = makeAssignment({ id: "wa_missed", workerSessionID: "ses_w1", status: "delivery_failed", report: receipt("inbox_m") })
+    const alerted = makeAssignment({
+      id: "wa_alerted",
+      workerSessionID: "ses_w2",
+      status: "delivery_failed",
+      report: receipt("inbox_a"),
+      escalations: [{ reason: CANCEL_ALERT, at: 1, sent: true }],
+    })
+    const failedOnce = makeAssignment({
+      id: "wa_failed",
+      workerSessionID: "ses_w3",
+      status: "delivery_failed",
+      report: receipt("inbox_f"),
+      escalations: [{ reason: CANCEL_ALERT, at: 1, sent: false }],
+    })
+    const inconsistent = makeAssignment({ id: "wa_bad", workerSessionID: "ses_w4", status: "delivery_failed", report: receipt("inbox_b", "delivered") })
+    const h = track(await startHarness({ assignments: [missed, alerted, failedOnce, inconsistent], options: { sweepMs: 15 } }))
+    await sleep(70)
+    const sent = cancelAlerts(h)
+    expect(sent.length).toBe(1)
+    expect(sent[0].sessionID).toBe("ses_coord")
+    expect(sent[0].text).toContain("wa_missed")
+    expect(sent[0].text).toContain(`reason=${CANCEL_ALERT}`)
+    expect(readState(h.statePath).assignments.wa_missed.escalations).toEqual([{ reason: CANCEL_ALERT, at: expect.any(Number), sent: true }])
+    // An alert already attempted (sent or failed) is neither repeated nor retried.
+    expect(readState(h.statePath).assignments.wa_alerted.escalations.length).toBe(1)
+    expect(readState(h.statePath).assignments.wa_failed.escalations.length).toBe(1)
+    expect(readState(h.statePath).assignments.wa_bad.escalations).toEqual([])
+    expect(h.logs.filter((l) => l.includes("cancellation_alert_reconciled")).length).toBe(1)
+    await sleep(40) // several more sweeps
+    expect(cancelAlerts(h).length).toBe(1)
+    expect(h.prompts.length).toBe(1)
+  })
+
+  test("shadow mode logs the reconciled alert once and sends nothing", async () => {
+    const missed = makeAssignment({ status: "delivery_failed", report: receipt("inbox_m") })
+    const h = track(await startHarness({ assignments: [missed], options: { shadow: true, sweepMs: 15 } }))
+    await sleep(70)
+    expect(h.prompts.length).toBe(0)
+    expect(h.logs.filter((l) => l.includes("shadow_would_alert") && l.includes(`reason=${CANCEL_ALERT}`)).length).toBe(1)
+    expect(readState(h.statePath).assignments.wa_1.escalations).toEqual([])
+  })
+
+  test("a disallowed coordinator gets no reconciled alert; the refusal is recorded", async () => {
+    const missed = makeAssignment({ status: "delivery_failed", coordinatorSessionID: "ses_bad", report: receipt("inbox_m") })
+    const h = track(await startHarness({ assignments: [missed], options: { sweepMs: 15 } }))
+    await sleep(70)
+    expect(h.prompts.length).toBe(0)
+    expect(readState(h.statePath).assignments.wa_1.escalations.map((e) => e.reason)).toEqual(["coordinator_not_allowed"])
+  })
+
+  test("an alert whose state write failed is not resent; the next attempt restores its record", async () => {
+    const h = track(await startHarness({ options: { sweepMs: 15 } }))
+    // Seed after setup so the first sweep that sees the assignment runs with the directory read-only.
+    seedState(h.statePath, [makeAssignment({ deadlineAt: Date.now() - 1000 })])
+    chmodSync(h.dir, 0o500)
+    try {
+      await sleep(45)
+    } finally {
+      chmodSync(h.dir, 0o700)
+    }
+    const expired = h.prompts.filter((p) => p.metadata?.workerReporting?.reason === "deadline_expired")
+    expect(expired.length).toBe(1)
+    expect(h.logs.some((l) => l.includes("state_write_failed"))).toBe(true)
+    expect(readState(h.statePath).assignments.wa_1.status).toBe("open") // nothing persisted
+    await sleep(45) // the next sweep re-derives the expiry and restores the record without resending
+    expect(h.prompts.filter((p) => p.metadata?.workerReporting?.reason === "deadline_expired").length).toBe(1)
+    const a = readState(h.statePath).assignments.wa_1
+    expect(a.status).toBe("expired")
+    expect(a.escalations).toEqual([{ reason: "deadline_expired", at: expect.any(Number), sent: true }])
   })
 })
 

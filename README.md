@@ -17,9 +17,15 @@ assignment/receipt design:
 - Delivery receipts are tracked separately from acceptance and **monotonic**:
   `unknown → enqueued → delivered` and `enqueued → cancelled`; `delivered` and `cancelled` are
   terminal, so out-of-order/late `enqueued` or `cancelled` events cannot downgrade a delivered
-  report (cancellation can flip an undelivered report to `delivery_failed` with one coordinator
-  alert). Receipts are buffered so an event arriving before the tool call returns still matches and
-  carries `deliveredAt`. Duplicate inbox events are deduped when seq/id/created is present.
+  report. A cancellation of an undelivered report flips it to `delivery_failed` with exactly one
+  `report_delivery_cancelled` coordinator alert, whether the cancellation is observed after the
+  receipt exists or arrives first (buffered, see below); a cancellation after delivery is ignored.
+  Receipts are buffered so an event arriving before the tool call returns still matches and
+  carries `deliveredAt`. A buffered cancellation raises the same alert when the receipt is
+  finalized (the inbox handler that follows sees no status transition), so both orderings alert
+  exactly once, an identical retry never re-alerts, and shadow mode only logs it. The event stream
+  is consumed one event at a time, so at most one inbox event is buffered per report. Duplicate
+  inbox events are deduped when seq/id/created is present.
 - Watchdog (event stream + sweep):
   - on `session.execution.succeeded` for an open assignment: schedule grace; at grace send at most
     `maxNudges` nudges to the worker (telling it to use `worker_report`), then one deduped coordinator
@@ -36,7 +42,9 @@ assignment/receipt design:
   arbitrary assignment for nudging (logged plus one deduped coordinator repair alert); grace timers
   are cleared on terminal transitions; execution/inbox dedupe keys avoid collapsing events without
   seq/id; a post-send state-write failure returns `persisted:false`, keeps an in-memory receipt so an
-  identical retry does not resend, and retries persistence; nudge/alert sends use safe persistence.
+  identical retry does not resend, and retries persistence; nudge/alert sends use safe persistence;
+  a cancellation buffered before the receipt exists alerts the coordinator exactly once at
+  finalization (on the recovery retry too), and a failing alert never fails the report.
 - **Shadow mode is the default** (`shadow: true`): `worker_report` still sends explicitly and records
   receipts, but autonomous nudges/alerts are only logged (`shadow_would_*`), never sent. Set
   `shadow: false` only after a live shadow pilot and explicit approval.
@@ -77,7 +85,9 @@ bash scripts/isolated-load.sh         # temp OpenCode server; checks /api/plugin
 
 Unit tests use mocked plugin contexts/event streams and temporary state files, covering:
 validation/state errors, worker_report acceptance/idempotency/refusal/delivery failure, receipt
-events and cancellation alerts, grace/nudge/escalation/no-loop, report-before/after-grace
+events and cancellation alerts (post-receipt and buffered before the receipt exists, including
+shadow mode, a failing alert, the persistence-recovery retry, the coordinator allowlist and
+watchdog interplay), grace/nudge/escalation/no-loop, report-before/after-grace
 suppression, duplicate end events, failed/interrupted no auto-wake, two-worker isolation, deadline
 sweep, shadow mode, reload reconciliation, status filtering/overdue/failed sends, and stream failure
 reconnect/health.

@@ -256,6 +256,16 @@ export default Plugin.define({
       persistStateSafe(state, now, `alert:${reason}`)
     }
 
+    // A cancellation that reaches the event stream while the report prompt is still in flight is
+    // buffered and applied when the receipt is finalized. The inbox handler queued behind that
+    // prompt then finds the receipt already `cancelled`, sees no transition and returns without
+    // alerting, so the coordinator alert has to be raised here. Same reason, text and dedupe path
+    // as the post-receipt path: either ordering yields exactly one `report_delivery_cancelled` alert.
+    async function alertIfCancelledAtAcceptance(state: ReportingState, assignment: Assignment, now: number): Promise<void> {
+      if (assignment.report?.deliveryStatus !== "cancelled") return
+      await sendCoordinatorAlertLocked(state, assignment, "report_delivery_cancelled", undefined, now)
+    }
+
     async function handleGrace(assignmentID: string): Promise<void> {
       await serialize(async () => {
         const state = readStateSafe()
@@ -555,6 +565,7 @@ export default Plugin.define({
                   shadowProgress.delete(cachedAssignment.id)
                   const persisted = persistStateSafe(state, Date.now(), "report_recovery")
                   if (persisted) unpersistedReceipts.delete(cacheKey)
+                  await alertIfCancelledAtAcceptance(state, cachedAssignment, Date.now())
                   return {
                     content: JSON.stringify({
                       ok: true,
@@ -642,6 +653,7 @@ export default Plugin.define({
                   deliveryStatus: assignment.report?.deliveryStatus ?? "unknown",
                 })
               }
+              await alertIfCancelledAtAcceptance(state, assignment, now)
               log("report_accepted", {
                 assignment: assignment.id,
                 worker: caller,

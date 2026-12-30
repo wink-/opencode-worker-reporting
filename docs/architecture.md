@@ -19,6 +19,27 @@ status: draft
 | Watchdog | Grace nudges, max-nudge escalation, run-failure/interruption alerts, deadline sweep, reload reconciliation, stream reconnect | `src/index.ts` |
 | Shared registry | `worker-session` registers assignments and reassignments; one open assignment per worker | `~/lab/bin/worker-session` |
 
+# Delivery receipts and cancellation alerts
+
+Receipt status is monotonic (`unknown → enqueued → delivered`, `enqueued → cancelled`) and
+`delivered`/`cancelled` are terminal. Inbox events are consumed one at a time from the event stream
+while `worker_report` holds the plugin's state lock for the duration of its coordinator prompt, so an
+event published during that prompt is buffered (`recentInboxStatus`) and applied when the receipt is
+finalized; at most one event is buffered per report, later events take the post-receipt path.
+
+A cancellation of an undelivered report flips the assignment to `delivery_failed` and must produce
+exactly one `report_delivery_cancelled` coordinator alert in either ordering:
+
+- **post-receipt**: the inbox handler records the transition `enqueued → cancelled`, persists, then
+  alerts (the handler only alerts on a transition, and the alert is deduped per reason);
+- **buffered**: `finalizeReportAccepted` already applies `cancelled`, so the inbox handler queued
+  behind the report finds no transition and returns; the finalize paths (first acceptance and the
+  persistence-recovery retry) therefore raise the same alert themselves, after the receipt is
+  persisted, through the same deduped `sendCoordinatorAlertLocked` path.
+
+Both paths share reason, text, metadata, shadow-mode logging and the coordinator allowlist; a
+failing alert is recorded as an unsent escalation and never fails the report.
+
 # Boundaries
 
 - Report text is sent to the registered coordinator but not stored in state/logs (only hash/length/receipt metadata).

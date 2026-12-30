@@ -11,12 +11,14 @@ import {
   emptyState,
   finalizeReportAccepted,
   hashText,
+  needsCancellationAlert,
   readState,
   recordFailedSend,
   recordInboxStatus,
   sanitizeError,
   validateOptions,
   writeState,
+  REPORT_DELIVERY_CANCELLED,
   type Assignment,
   type ReportingState,
   type StreamHealth,
@@ -200,6 +202,22 @@ describe("escalations and text", () => {
     expect(a.escalations.length).toBe(1)
     expect(sanitizeError(new Error("failed password=abc token: xyz")).includes("abc")).toBe(false)
     expect(sanitizeError("a".repeat(500)).length).toBe(200)
+  })
+
+  test("needsCancellationAlert only for a cancelled, undelivered report with no alert attempt on record", () => {
+    const cancelled = makeAssignment()
+    finalizeReportAccepted(stateWith([cancelled]), cancelled, "report", "inbox_c", 2000, "cancelled")
+    expect(needsCancellationAlert(cancelled)).toBe(true)
+    // Any attempt on record (sent or failed) satisfies the one-alert promise.
+    addEscalation(cancelled, REPORT_DELIVERY_CANCELLED, false, 2100, "inbox closed")
+    expect(needsCancellationAlert(cancelled)).toBe(false)
+    // A delivered report, an open assignment, and other terminal states never need the alert.
+    const delivered = makeAssignment({ id: "wa_d" })
+    finalizeReportAccepted(stateWith([delivered]), delivered, "report", "inbox_d", 2000, "delivered")
+    expect(needsCancellationAlert(delivered)).toBe(false)
+    expect(needsCancellationAlert(makeAssignment())).toBe(false)
+    expect(needsCancellationAlert(makeAssignment({ status: "run_failed" }))).toBe(false)
+    expect(needsCancellationAlert(makeAssignment({ status: "delivery_failed", report: { ...delivered.report!, inboxID: "inbox_x" } }))).toBe(false)
   })
 
   test("message builders include assignment/reporting contract and sanitized detail", () => {

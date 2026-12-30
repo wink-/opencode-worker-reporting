@@ -40,6 +40,15 @@ exactly one `report_delivery_cancelled` coordinator alert in either ordering:
 Both paths share reason, text, metadata, shadow-mode logging and the coordinator allowlist; a
 failing alert is recorded as an unsent escalation and never fails the report.
 
+Because the receipt is terminal once cancelled, no later inbox event can re-trigger the alert, so
+the deadline sweep also reconciles any `delivery_failed` assignment with a `cancelled` receipt and
+no `report_delivery_cancelled` attempt on record (`needsCancellationAlert`): receipt persisted
+before the plugin stopped, alert state write failed, or state written by a version without the
+buffered path. The reconciliation runs once per assignment per process; an attempt on record
+(sent or failed) is never repeated. Alerts attempted in this process are kept in memory with their
+record: a later attempt for the same reason never resends, but restores the record when its state
+write had failed, so dedupe stays exact across a restart.
+
 # Boundaries
 
 - Report text is sent to the registered coordinator but not stored in state/logs (only hash/length/receipt metadata).

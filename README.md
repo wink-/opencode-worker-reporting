@@ -34,6 +34,10 @@ assignment/receipt design:
   - on `session.execution.failed` / `interrupted`: no auto-wake; assignment becomes
     `run_failed` / `run_interrupted` and one coordinator alert is recorded;
   - deadline sweep expires overdue `open` assignments once and sends one `deadline_expired` alert;
+    it also reconciles `delivery_failed` assignments whose cancellation alert was never recorded
+    (receipt persisted before the plugin stopped, alert state write failed, or an earlier version)
+    with the same deduped `report_delivery_cancelled` alert — once per process, never retried
+    once an attempt (sent or failed) is on record;
   - reload reconciliation: startup sweep loads persisted state and expires overdue assignments;
   - event stream failure is recorded in health (`connected`, `lastEventAt`, `lastErrorAt`,
     `errorCount`, sanitized `lastError`) and reconnects after `reconnectMs`.
@@ -44,7 +48,9 @@ assignment/receipt design:
   seq/id; a post-send state-write failure returns `persisted:false`, keeps an in-memory receipt so an
   identical retry does not resend, and retries persistence; nudge/alert sends use safe persistence;
   a cancellation buffered before the receipt exists alerts the coordinator exactly once at
-  finalization (on the recovery retry too), and a failing alert never fails the report.
+  finalization (on the recovery retry too), and a failing alert never fails the report;
+  an alert whose escalation record failed to persist is never resent — the next attempt for the
+  same reason restores the record from memory.
 - **Shadow mode is the default** (`shadow: true`): `worker_report` still sends explicitly and records
   receipts, but autonomous nudges/alerts are only logged (`shadow_would_*`), never sent. Set
   `shadow: false` only after a live shadow pilot and explicit approval.
@@ -87,7 +93,8 @@ Unit tests use mocked plugin contexts/event streams and temporary state files, c
 validation/state errors, worker_report acceptance/idempotency/refusal/delivery failure, receipt
 events and cancellation alerts (post-receipt and buffered before the receipt exists, including
 shadow mode, a failing alert, the persistence-recovery retry, the coordinator allowlist and
-watchdog interplay), grace/nudge/escalation/no-loop, report-before/after-grace
+watchdog interplay), cancellation-alert reconciliation in the sweep and restoration of an alert
+record lost to a failed state write, grace/nudge/escalation/no-loop, report-before/after-grace
 suppression, duplicate end events, failed/interrupted no auto-wake, two-worker isolation, deadline
 sweep, shadow mode, reload reconciliation, status filtering/overdue/failed sends, and stream failure
 reconnect/health.

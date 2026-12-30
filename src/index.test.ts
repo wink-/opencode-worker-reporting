@@ -615,6 +615,13 @@ describe("cancellation buffered before worker_report returns", () => {
     expect(second).toMatchObject({ ok: true, idempotent: true, persisted: true, deliveryStatus: "cancelled" })
     expect(h.prompts.length).toBe(2) // the report was not resent; no second alert
     expect(readState(h.statePath).assignments.wa_1.status).toBe("delivery_failed")
+    // The retry restores the alert record that the failed state write dropped, without resending:
+    // the record keeps the original attempt time while the assignment's updatedAt stays monotonic.
+    const restored = readState(h.statePath).assignments.wa_1
+    expect(restored.escalations).toEqual([{ reason: CANCEL_ALERT, at: expect.any(Number), sent: true }])
+    expect(restored.escalations[0].at).toBeLessThan(restored.report!.acceptedAt)
+    expect(restored.updatedAt).toBeGreaterThanOrEqual(restored.report!.acceptedAt)
+    expect(h.logs.filter((l) => l.includes("alert_record_restored") && l.includes(`reason=${CANCEL_ALERT}`)).length).toBe(1)
   })
 
   test("allowedCoordinators: a disallowed coordinator is refused before any send, so nothing is buffered or alerted", async () => {
@@ -641,6 +648,92 @@ describe("cancellation buffered before worker_report returns", () => {
     expect(h.prompts.filter((p) => p.metadata?.workerReporting?.reason === "max_nudges_exceeded").length).toBe(0)
     expect(cancelAlerts(h).length).toBe(1)
     expect(h.prompts.length).toBe(2)
+  })
+})
+
+describe("cancellation alert reconciliation (sweep)", () => {
+  const CANCEL_ALERT = "report_delivery_cancelled"
+  const cancelAlerts = (h: { prompts: any[] }) => h.prompts.filter((p) => p.metadata?.workerReporting?.reason === CANCEL_ALERT)
+  const receipt = (inboxID: string, deliveryStatus: "cancelled" | "delivered" = "cancelled"): Assignment["report"] => ({
+    hash: "abc",
+    length: 3,
+    acceptedAt: 1,
+    inboxID,
+    deliveryStatus,
+    updatedAt: 1,
+  })
+
+  test("the sweep alerts once for delivery_failed assignments whose cancellation alert was never recorded", async () => {
+    const missed = makeAssignment({ id: "wa_missed", workerSessionID: "ses_w1", status: "delivery_failed", report: receipt("inbox_m") })
+    const alerted = makeAssignment({
+      id: "wa_alerted",
+      workerSessionID: "ses_w2",
+      status: "delivery_failed",
+      report: receipt("inbox_a"),
+      escalations: [{ reason: CANCEL_ALERT, at: 1, sent: true }],
+    })
+    const failedOnce = makeAssignment({
+      id: "wa_failed",
+      workerSessionID: "ses_w3",
+      status: "delivery_failed",
+      report: receipt("inbox_f"),
+      escalations: [{ reason: CANCEL_ALERT, at: 1, sent: false }],
+    })
+    const inconsistent = makeAssignment({ id: "wa_bad", workerSessionID: "ses_w4", status: "delivery_failed", report: receipt("inbox_b", "delivered") })
+    const h = track(await startHarness({ assignments: [missed, alerted, failedOnce, inconsistent], options: { sweepMs: 15 } }))
+    await sleep(70)
+    const sent = cancelAlerts(h)
+    expect(sent.length).toBe(1)
+    expect(sent[0].sessionID).toBe("ses_coord")
+    expect(sent[0].text).toContain("wa_missed")
+    expect(sent[0].text).toContain(`reason=${CANCEL_ALERT}`)
+    expect(readState(h.statePath).assignments.wa_missed.escalations).toEqual([{ reason: CANCEL_ALERT, at: expect.any(Number), sent: true }])
+    // An alert already attempted (sent or failed) is neither repeated nor retried.
+    expect(readState(h.statePath).assignments.wa_alerted.escalations.length).toBe(1)
+    expect(readState(h.statePath).assignments.wa_failed.escalations.length).toBe(1)
+    expect(readState(h.statePath).assignments.wa_bad.escalations).toEqual([])
+    expect(h.logs.filter((l) => l.includes("cancellation_alert_reconciled")).length).toBe(1)
+    await sleep(40) // several more sweeps
+    expect(cancelAlerts(h).length).toBe(1)
+    expect(h.prompts.length).toBe(1)
+  })
+
+  test("shadow mode logs the reconciled alert once and sends nothing", async () => {
+    const missed = makeAssignment({ status: "delivery_failed", report: receipt("inbox_m") })
+    const h = track(await startHarness({ assignments: [missed], options: { shadow: true, sweepMs: 15 } }))
+    await sleep(70)
+    expect(h.prompts.length).toBe(0)
+    expect(h.logs.filter((l) => l.includes("shadow_would_alert") && l.includes(`reason=${CANCEL_ALERT}`)).length).toBe(1)
+    expect(readState(h.statePath).assignments.wa_1.escalations).toEqual([])
+  })
+
+  test("a disallowed coordinator gets no reconciled alert; the refusal is recorded", async () => {
+    const missed = makeAssignment({ status: "delivery_failed", coordinatorSessionID: "ses_bad", report: receipt("inbox_m") })
+    const h = track(await startHarness({ assignments: [missed], options: { sweepMs: 15 } }))
+    await sleep(70)
+    expect(h.prompts.length).toBe(0)
+    expect(readState(h.statePath).assignments.wa_1.escalations.map((e) => e.reason)).toEqual(["coordinator_not_allowed"])
+  })
+
+  test("an alert whose state write failed is not resent; the next attempt restores its record", async () => {
+    const h = track(await startHarness({ options: { sweepMs: 15 } }))
+    // Seed after setup so the first sweep that sees the assignment runs with the directory read-only.
+    seedState(h.statePath, [makeAssignment({ deadlineAt: Date.now() - 1000 })])
+    chmodSync(h.dir, 0o500)
+    try {
+      await sleep(45)
+    } finally {
+      chmodSync(h.dir, 0o700)
+    }
+    const expired = h.prompts.filter((p) => p.metadata?.workerReporting?.reason === "deadline_expired")
+    expect(expired.length).toBe(1)
+    expect(h.logs.some((l) => l.includes("state_write_failed"))).toBe(true)
+    expect(readState(h.statePath).assignments.wa_1.status).toBe("open") // nothing persisted
+    await sleep(45) // the next sweep re-derives the expiry and restores the record without resending
+    expect(h.prompts.filter((p) => p.metadata?.workerReporting?.reason === "deadline_expired").length).toBe(1)
+    const a = readState(h.statePath).assignments.wa_1
+    expect(a.status).toBe("expired")
+    expect(a.escalations).toEqual([{ reason: "deadline_expired", at: expect.any(Number), sent: true }])
   })
 })
 

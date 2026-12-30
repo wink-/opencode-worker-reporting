@@ -12,15 +12,18 @@ import {
   hasEscalation,
   hashText,
   isOpen,
+  needsCancellationAlert,
   openAssignmentsForWorker,
   readState,
   recordFailedSend,
   recordInboxStatus,
+  REPORT_DELIVERY_CANCELLED,
   sanitizeError,
   transitionDeliveryStatus,
   validateOptions,
   writeState,
   type Assignment,
+  type EscalationRecord,
   type ExecutionEventLike,
   type InboxEventLike,
   type ReportDeliveryStatus,
@@ -147,7 +150,10 @@ export default Plugin.define({
     }
 
     const shadowProgress = new Map<string, number>()
-    const memoryEscalations = new Set<string>()
+    // Alert attempts made in this process, keyed `${assignmentID}:${reason}`. An attempt is never
+    // repeated; when its escalation record failed to persist, the record is restored from here.
+    const memoryEscalations = new Map<string, EscalationRecord>()
+    const reconciledCancellations = new Set<string>()
     const unpersistedReceipts = new Map<
       string,
       { assignmentID: string; inboxID: string | null; deliveryStatus: ReportDeliveryStatus }
@@ -225,7 +231,17 @@ export default Plugin.define({
       now: number,
     ): Promise<void> {
       const memoryKey = `${assignment.id}:${reason}`
-      if (hasEscalation(assignment, reason) || memoryEscalations.has(memoryKey)) return
+      if (hasEscalation(assignment, reason)) return
+      const remembered = memoryEscalations.get(memoryKey)
+      if (remembered) {
+        // Already attempted in this process. Never resend; only restore a record whose state write
+        // failed, keeping the original attempt time while updatedAt stays monotonic.
+        assignment.escalations.push({ ...remembered })
+        assignment.updatedAt = now
+        persistStateSafe(state, now, `alert:${reason}`)
+        log("alert_record_restored", { assignment: assignment.id, reason, sent: remembered.sent })
+        return
+      }
       if (!coordinatorAllowed(assignment)) {
         recordDisallowedCoordinator(state, assignment, now, "alert")
         return
@@ -242,12 +258,12 @@ export default Plugin.define({
           delivery: "queue",
           metadata: { workerReporting: { assignmentID: assignment.id, reason } },
         })
-        memoryEscalations.add(memoryKey)
+        memoryEscalations.set(memoryKey, { reason, at: now, sent: true })
         addEscalation(assignment, reason, true, now)
         log("alert_sent", { assignment: assignment.id, worker: assignment.workerSessionID, reason })
       } catch (error) {
         const msg = sanitizeError(error)
-        memoryEscalations.add(memoryKey)
+        memoryEscalations.set(memoryKey, { reason, at: now, sent: false, detail: msg })
         addEscalation(assignment, reason, false, now, msg)
         recordFailedSend(assignment, msg, now)
         log("alert_failed", { assignment: assignment.id, worker: assignment.workerSessionID, reason, error: msg })
@@ -263,7 +279,7 @@ export default Plugin.define({
     // as the post-receipt path: either ordering yields exactly one `report_delivery_cancelled` alert.
     async function alertIfCancelledAtAcceptance(state: ReportingState, assignment: Assignment, now: number): Promise<void> {
       if (assignment.report?.deliveryStatus !== "cancelled") return
-      await sendCoordinatorAlertLocked(state, assignment, "report_delivery_cancelled", undefined, now)
+      await sendCoordinatorAlertLocked(state, assignment, REPORT_DELIVERY_CANCELLED, undefined, now)
     }
 
     async function handleGrace(assignmentID: string): Promise<void> {
@@ -336,6 +352,16 @@ export default Plugin.define({
             await sendCoordinatorAlertLocked(state, assignment, "deadline_expired", undefined, now)
           }
         }
+        // A cancellation alert can be missing when the receipt was persisted before the alert and the
+        // plugin stopped in between, when the alert's own state write failed, or under a version that
+        // dropped buffered cancellations. The receipt is terminal, so no inbox event can re-trigger
+        // the alert path: reconcile it here, once per process (the alert itself stays deduped).
+        for (const assignment of Object.values(state.assignments)) {
+          if (!needsCancellationAlert(assignment) || reconciledCancellations.has(assignment.id)) continue
+          reconciledCancellations.add(assignment.id)
+          log("cancellation_alert_reconciled", { assignment: assignment.id, worker: assignment.workerSessionID })
+          await sendCoordinatorAlertLocked(state, assignment, REPORT_DELIVERY_CANCELLED, undefined, now)
+        }
         if (changed) persistStateSafe(state, now, "sweep")
       })
     }
@@ -384,7 +410,7 @@ export default Plugin.define({
         persistStateSafe(state, now, `receipt:${status}`)
         log("receipt_updated", { assignment: assignment.id, inbox: inboxID, status })
         if (status === "cancelled" && assignment.status === "delivery_failed") {
-          await sendCoordinatorAlertLocked(state, assignment, "report_delivery_cancelled", undefined, now)
+          await sendCoordinatorAlertLocked(state, assignment, REPORT_DELIVERY_CANCELLED, undefined, now)
         }
       })
     }

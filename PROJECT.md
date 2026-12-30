@@ -6,9 +6,9 @@ tags: [project, opencode, plugin, reporting, orchestration]
 x-lab-owner: "Oracle"
 x-lab-stage: evaluated
 x-lab-target: "opencode-plugin"
-x-lab-victory: "34 Bun tests/228 expects pass, build and isolated OpenCode 2.6.7 load active; worker_report routes registered assignments, receipts track inbox enqueued/delivered/cancelled monotonically, shadow/active watchdog and status behave, and eval/evaluate.sh passes"
+x-lab-victory: "49 Bun tests/343 expects pass, build and isolated OpenCode 2.6.7 load active; worker_report routes registered assignments, receipts track inbox enqueued/delivered/cancelled monotonically with exactly one cancellation alert in either ordering (buffered or post-receipt) and sweep reconciliation of missed alerts, shadow/active watchdog and status behave, and eval/evaluate.sh passes"
 x-lab-created: "2026-12-28T02:15:00Z"
-x-lab-updated: "2026-12-28T02:14:39Z"
+x-lab-updated: "2026-12-30T03:53:29Z"
 ---
 
 # opencode-worker-reporting
@@ -17,18 +17,18 @@ OpenCode V2 server plugin: shared worker assignment registry, `worker_report` an
 
 ## Purpose
 
-Make persistent worker reporting reliable: register (coordinator, worker, title, deadline) before dispatch, let workers report through a tool that derives caller and target, track delivery receipts from inbox events, and nudge/escalate missing reports with dedupe and safe persistence.
+Make persistent worker reporting reliable: register (coordinator, worker, title, deadline) before dispatch, let workers report through a tool that derives caller and target, track delivery receipts from inbox events (a cancellation of an undelivered report alerts the coordinator exactly once in either ordering, and the sweep reconciles a missed alert), and nudge/escalate missing reports with dedupe and safe persistence.
 
 ## Scope
 
 - `index.ts`, `src/logic.ts`, `src/index.ts` — plugin state store, validation, tools, watchdog, stream loop.
-- `src/logic.test.ts`, `src/index.test.ts` — 34 tests with mocked server contexts and temp state.
+- `src/logic.test.ts`, `src/index.test.ts` — 49 tests with mocked server contexts and temp state.
 - `scripts/isolated-load.sh` — disposable OpenCode server load check.
 - Shared JSON state schema matching `~/lab/bin/worker-session`.
 
 ## Victory criteria
 
-- `bun test` 34 pass / 228 expects; `bun build` success.
+- `bun test` 49 pass / 343 expects; `bun build` success.
 - Isolated OpenCode 2.6.7 server lists `opencode.worker-reporting` active.
 - Live shadow/active reporting verified: worker_report receipt delivered, active nudge recovers a silent worker.
 - `lab eval opencode-worker-reporting` PASS.
@@ -48,3 +48,4 @@ Make persistent worker reporting reliable: register (coordinator, worker, title,
 ## Stage history
 
 - 2026-12-28: Created workspace from hardened archive plugin commit 70b111a; live local active (`shadow:false`, `graceMs:30000`); evaluated.
+- 2026-12-30: Fixed the buffered-cancellation alert gap (a cancellation buffered before the receipt exists now alerts exactly once at finalization) and added sweep reconciliation of missed cancellation alerts plus restoration of alert records lost to failed state writes; re-evaluated (49 tests / 343 expects).

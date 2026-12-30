@@ -84,7 +84,7 @@ status are persisted. Errors are sanitized/truncated and common secret patterns 
 ## Tests and verification
 
 ```bash
-bun test                              # 34 unit/integration tests
+bun test                              # 49 unit/integration tests
 bun build src/index.ts --target=bun --no-bundle --outfile=/tmp/opencode/worker-reporting-build.js
 bash scripts/isolated-load.sh         # temp OpenCode server; checks /api/plugin active
 ```

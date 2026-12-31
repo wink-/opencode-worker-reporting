@@ -47,6 +47,7 @@ type Ctx = {
   }
   session?: {
     prompt(input: SessionPromptInput): Promise<unknown>
+    get?(input: { sessionID: string }): Promise<unknown>
   }
   tool?: {
     transform(callback: (editor: { add(tool: any): void }) => void): Promise<{ dispose?: () => void | Promise<void> }>
@@ -189,12 +190,59 @@ export default Plugin.define({
       return false
     }
 
-    function coordinatorAllowed(assignment: Assignment): boolean {
-      return options.allowedCoordinators.includes(assignment.coordinatorSessionID)
+    const HANDOFF_METADATA_KEY = "opencode.session-handoff"
+    // Lineage is walked at most this many predecessor hops; the next hop is refused.
+    const MAX_ROTATION_DEPTH = 5
+
+    function handoffMetadata(record: unknown): Record<string, unknown> | null {
+      const meta = (record as { metadata?: unknown } | null)?.metadata
+      if (!meta || typeof meta !== "object" || Array.isArray(meta)) return null
+      const handoff = (meta as Record<string, unknown>)[HANDOFF_METADATA_KEY]
+      if (!handoff || typeof handoff !== "object" || Array.isArray(handoff)) return null
+      return handoff as Record<string, unknown>
     }
 
-    function recordDisallowedCoordinator(state: ReportingState, assignment: Assignment, now: number, context: string) {
-      if (coordinatorAllowed(assignment)) return false
+    // True only for a rotation successor of an allowed coordinator, as stamped by the session
+    // handoff/rotation wizard: the session carries `rotatedFrom`, the predecessor carries the
+    // matching `rotatedTo`, the predecessor is archived, and the predecessor is itself allowed
+    // (allowlisted or recursively an accepted successor), at most MAX_ROTATION_DEPTH hops up.
+    // Every failed lookup, malformed value, cycle or depth overflow fails closed.
+    async function isRotationSuccessor(sessionID: string): Promise<boolean> {
+      const get = context.session?.get
+      if (typeof get !== "function") return false
+      const visited = new Set<string>([sessionID])
+      let current = sessionID
+      for (let hop = 0; hop < MAX_ROTATION_DEPTH; hop++) {
+        try {
+          const successorRecord = await get({ sessionID: current })
+          const rotatedFrom = handoffMetadata(successorRecord)?.rotatedFrom
+          if (typeof rotatedFrom !== "string" || !rotatedFrom.trim() || rotatedFrom === current) return false
+          const predecessorRecord = await get({ sessionID: rotatedFrom })
+          if (!predecessorRecord || typeof predecessorRecord !== "object") return false
+          const predecessorHandoff = handoffMetadata(predecessorRecord)
+          if (predecessorHandoff?.rotatedTo !== current) return false
+          if (!(predecessorRecord as { time?: { archived?: unknown } }).time?.archived) return false
+          if (options.allowedCoordinators.includes(rotatedFrom)) return true
+          if (visited.has(rotatedFrom)) return false // cycle
+          visited.add(rotatedFrom)
+          current = rotatedFrom
+        } catch {
+          return false
+        }
+      }
+      return false
+    }
+
+    async function coordinatorAllowed(assignment: Assignment): Promise<boolean> {
+      if (options.allowedCoordinators.includes(assignment.coordinatorSessionID)) return true
+      if (!options.allowRotationSuccessors) return false
+      const allowed = await isRotationSuccessor(assignment.coordinatorSessionID)
+      if (allowed) log("coordinator_accepted_via_rotation", { coordinator: assignment.coordinatorSessionID })
+      return allowed
+    }
+
+    async function recordDisallowedCoordinator(state: ReportingState, assignment: Assignment, now: number, context: string) {
+      if (await coordinatorAllowed(assignment)) return false
       log("coordinator_not_allowed", {
         assignment: assignment.id,
         worker: assignment.workerSessionID,
@@ -242,8 +290,8 @@ export default Plugin.define({
         log("alert_record_restored", { assignment: assignment.id, reason, sent: remembered.sent })
         return
       }
-      if (!coordinatorAllowed(assignment)) {
-        recordDisallowedCoordinator(state, assignment, now, "alert")
+      if (!(await coordinatorAllowed(assignment))) {
+        await recordDisallowedCoordinator(state, assignment, now, "alert")
         return
       }
       if (options.shadow) {
@@ -288,7 +336,7 @@ export default Plugin.define({
         const assignment = state.assignments[assignmentID]
         if (!assignment || !isOpen(assignment)) return
         const now = Date.now()
-        if (recordDisallowedCoordinator(state, assignment, now, "nudge")) return
+        if (await recordDisallowedCoordinator(state, assignment, now, "nudge")) return
         if (options.shadow) {
           const simulated = Math.max(assignment.nudgesSent, shadowProgress.get(assignment.id) ?? 0)
           const action = simulated < options.maxNudges ? "nudge" : "escalate"
@@ -346,7 +394,7 @@ export default Plugin.define({
           log("assignment_expired", { assignment: assignment.id, worker: assignment.workerSessionID })
           if (options.shadow) {
             log("shadow_would_alert", { assignment: assignment.id, worker: assignment.workerSessionID, reason: "deadline_expired" })
-          } else if (recordDisallowedCoordinator(state, assignment, now, "deadline_expired")) {
+          } else if (await recordDisallowedCoordinator(state, assignment, now, "deadline_expired")) {
             // recorded local blocked escalation; no outbound alert
           } else {
             await sendCoordinatorAlertLocked(state, assignment, "deadline_expired", undefined, now)
@@ -453,7 +501,7 @@ export default Plugin.define({
           return
         }
         const assignment = open[0]
-        if (recordDisallowedCoordinator(state, assignment, now, "run_end")) return
+        if (await recordDisallowedCoordinator(state, assignment, now, "run_end")) return
         if (type === EXEC_SUCCEEDED) {
           assignment.lastRun = { outcome: "succeeded", at: now }
           assignment.updatedAt = now
@@ -620,13 +668,16 @@ export default Plugin.define({
                 log("report_refused", { worker: caller, reason: attempt.error })
                 return { content: `worker_report refused: ${attempt.error}` }
               }
-              if (!options.allowedCoordinators.includes(attempt.assignment.coordinatorSessionID)) {
+              if (!(await coordinatorAllowed(attempt.assignment))) {
                 log("report_refused", {
                   assignment: attempt.assignment.id,
                   worker: caller,
                   reason: "coordinator_not_allowed",
                 })
-                return { content: "worker_report refused: registered coordinator is not in allowedCoordinators" }
+                const hint = options.allowRotationSuccessors
+                  ? ""
+                  : " (or set allowRotationSuccessors to accept a rotation successor)"
+                return { content: `worker_report refused: registered coordinator is not in allowedCoordinators${hint}` }
               }
               if (attempt.kind === "idempotent") {
                 const report = attempt.assignment.report

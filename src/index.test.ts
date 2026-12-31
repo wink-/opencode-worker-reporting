@@ -91,11 +91,20 @@ function seedState(path: string, assignments: Assignment[]) {
   writeState(path, state)
 }
 
+type SessionRecord = {
+  id: string
+  metadata?: Record<string, unknown>
+  time?: { archived?: number | string | boolean }
+}
+
 type HarnessOpts = {
   options?: Record<string, unknown>
   assignments?: Assignment[]
   promptImpl?: (input: any, prompts: any[]) => Promise<any>
   subscribeImpl?: (opts: any, count: number) => AsyncIterable<any>
+  sessions?: Record<string, SessionRecord>
+  getImpl?: (input: { sessionID: string }, sessions: Map<string, SessionRecord>) => Promise<unknown>
+  omitSessionGet?: boolean
 }
 
 function makeHarnessBase(opts: HarnessOpts = {}) {
@@ -104,6 +113,8 @@ function makeHarnessBase(opts: HarnessOpts = {}) {
   if (opts.assignments) seedState(statePath, opts.assignments)
   const stream = makeStream()
   const prompts: any[] = []
+  const getCalls: Array<{ sessionID: string }> = []
+  const sessions = new Map<string, SessionRecord>(Object.entries(opts.sessions ?? {}))
   const tools = new Map<string, any>()
   const subscribeCalls: any[] = []
   const logs: string[] = []
@@ -112,6 +123,22 @@ function makeHarnessBase(opts: HarnessOpts = {}) {
     logs.push(args.map(String).join(" "))
   }
   let subscribeCount = 0
+  const sessionApi: any = {
+    async prompt(input: any) {
+      prompts.push(input)
+      if (opts.promptImpl) return opts.promptImpl(input, prompts)
+      return { id: `inbox_${prompts.length}`, sessionID: input.sessionID, delivery: input.delivery }
+    },
+  }
+  if (!opts.omitSessionGet) {
+    sessionApi.get = async (input: { sessionID: string }) => {
+      getCalls.push(input)
+      if (opts.getImpl) return opts.getImpl(input, sessions)
+      const record = sessions.get(input?.sessionID)
+      if (!record) throw new Error(`session not found: ${input?.sessionID}`)
+      return record
+    }
+  }
   const ctx: any = {
     options: {
       allowedCoordinators: ["ses_coord"],
@@ -132,13 +159,7 @@ function makeHarnessBase(opts: HarnessOpts = {}) {
         return stream.iterable
       },
     },
-    session: {
-      async prompt(input: any) {
-        prompts.push(input)
-        if (opts.promptImpl) return opts.promptImpl(input, prompts)
-        return { id: `inbox_${prompts.length}`, sessionID: input.sessionID, delivery: input.delivery }
-      },
-    },
+    session: sessionApi,
     tool: {
       async transform(cb: any) {
         cb({ add(tool: any) { tools.set(tool.name, tool) } })
@@ -152,6 +173,8 @@ function makeHarnessBase(opts: HarnessOpts = {}) {
     ctx,
     stream,
     prompts,
+    getCalls,
+    sessions,
     tools,
     subscribeCalls,
     logs,
@@ -998,5 +1021,213 @@ describe("watchdog and assignment isolation", () => {
     expect(status.stream.errorCount).toBeGreaterThanOrEqual(1)
     expect(status.stream.lastError).toBe("stream broken")
     expect(status.stream.connected).toBe(true)
+  })
+})
+
+describe("rotation successors", () => {
+  const HANDOFF = "opencode.session-handoff"
+  const ARCHIVED_AT = 4102444800000
+  const ALLOWED = "ses_coord" // the harness default allowlist entry
+  type Handoff = { rotatedFrom?: string; rotatedTo?: string }
+  type Row = { id: string; handoff?: Handoff; archived?: boolean }
+
+  // Builds the sessions table the harness session.get mock serves. A row with no `handoff` still
+  // carries the metadata key with an empty object, matching a session the rotation wizard touched
+  // incompletely; rows without `archived` have no time.archived at all.
+  function sessionsOf(rows: Row[]): Record<string, SessionRecord> {
+    const sessions: Record<string, SessionRecord> = {}
+    for (const row of rows) {
+      sessions[row.id] = {
+        id: row.id,
+        metadata: { [HANDOFF]: { ...(row.handoff ?? {}) } },
+        ...(row.archived ? { time: { archived: ARCHIVED_AT } } : {}),
+      }
+    }
+    return sessions
+  }
+
+  // The happy bidirectional pair used by the acceptance tests: assignment coordinator ses_succ
+  // rotated from the allowlisted session, which is archived and stamped rotatedTo back.
+  const successorPair: Row[] = [
+    { id: "ses_succ", handoff: { rotatedFrom: ALLOWED } },
+    { id: ALLOWED, handoff: { rotatedTo: "ses_succ" }, archived: true },
+  ]
+
+  async function startRefusal(rows: Row[], opts: HarnessOpts = {}) {
+    const h = track(
+      await startHarness({
+        options: { allowRotationSuccessors: true },
+        assignments: [makeAssignment({ coordinatorSessionID: "ses_succ" })],
+        sessions: sessionsOf(rows),
+        ...opts,
+      }),
+    )
+    const res = await h.tools.get("worker_report").execute({ text: REPORT }, { sessionID: "ses_worker" })
+    expect(res.content).toContain("refused")
+    expect(res.content).toContain("coordinator is not in allowedCoordinators")
+    expect(h.prompts.length).toBe(0)
+    const a = readState(h.statePath).assignments.wa_1
+    expect(a.status).toBe("open")
+    return h
+  }
+
+  test("worker_report routes to an accepted rotation successor end-to-end", async () => {
+    const h = track(
+      await startHarness({
+        options: { allowRotationSuccessors: true },
+        assignments: [makeAssignment({ coordinatorSessionID: "ses_succ" })],
+        sessions: sessionsOf(successorPair),
+      }),
+    )
+    const res = JSON.parse((await h.tools.get("worker_report").execute({ text: REPORT }, { sessionID: "ses_worker" })).content)
+    expect(res).toMatchObject({ ok: true, assignmentID: "wa_1", inboxID: "inbox_1", deliveryStatus: "enqueued" })
+    expect(h.prompts.length).toBe(1)
+    expect(h.prompts[0].sessionID).toBe("ses_succ")
+    expect(h.prompts[0].delivery).toBe("queue")
+    expect(h.prompts[0].metadata.workerReport.assignmentID).toBe("wa_1")
+    expect(h.prompts[0].text).toBe(REPORT)
+    // Lineage was actually consulted, not silently skipped.
+    expect(h.getCalls.map((c) => c.sessionID)).toContain("ses_succ")
+    expect(h.getCalls.map((c) => c.sessionID)).toContain(ALLOWED)
+    const a = readState(h.statePath).assignments.wa_1
+    expect(a.status).toBe("reported")
+    expect(a.report?.inboxID).toBe("inbox_1")
+    expect(a.escalations.map((e) => e.reason)).not.toContain("coordinator_not_allowed")
+  })
+
+  test("accepts a chain of two rotations rooted at the allowlisted predecessor", async () => {
+    const h = track(
+      await startHarness({
+        options: { allowRotationSuccessors: true },
+        assignments: [makeAssignment({ id: "wa_chain", coordinatorSessionID: "ses_succ2", workerSessionID: "ses_w_chain" })],
+        sessions: sessionsOf([
+          { id: "ses_succ2", handoff: { rotatedFrom: "ses_succ1" } },
+          { id: "ses_succ1", handoff: { rotatedFrom: ALLOWED, rotatedTo: "ses_succ2" }, archived: true },
+          { id: ALLOWED, handoff: { rotatedTo: "ses_succ1" }, archived: true },
+        ]),
+      }),
+    )
+    const res = JSON.parse((await h.tools.get("worker_report").execute({ text: REPORT }, { sessionID: "ses_w_chain" })).content)
+    expect(res.ok).toBe(true)
+    expect(h.prompts.length).toBe(1)
+    expect(h.prompts[0].sessionID).toBe("ses_succ2")
+  })
+
+  test("accepts lineage at exactly the maximum depth of five hops", async () => {
+    const rows: Row[] = [
+      { id: "ses_s5", handoff: { rotatedFrom: "ses_s4" } },
+      { id: "ses_s4", handoff: { rotatedFrom: "ses_s3", rotatedTo: "ses_s5" }, archived: true },
+      { id: "ses_s3", handoff: { rotatedFrom: "ses_s2", rotatedTo: "ses_s4" }, archived: true },
+      { id: "ses_s2", handoff: { rotatedFrom: "ses_s1", rotatedTo: "ses_s3" }, archived: true },
+      { id: "ses_s1", handoff: { rotatedFrom: ALLOWED, rotatedTo: "ses_s2" }, archived: true },
+      { id: ALLOWED, handoff: { rotatedTo: "ses_s1" }, archived: true },
+    ]
+    const h = track(
+      await startHarness({
+        options: { allowRotationSuccessors: true },
+        assignments: [makeAssignment({ id: "wa_deep", coordinatorSessionID: "ses_s5", workerSessionID: "ses_w_deep" })],
+        sessions: sessionsOf(rows),
+      }),
+    )
+    const res = JSON.parse((await h.tools.get("worker_report").execute({ text: REPORT }, { sessionID: "ses_w_deep" })).content)
+    expect(res.ok).toBe(true)
+    expect(h.prompts[0].sessionID).toBe("ses_s5")
+  })
+
+  test("refuses when the option is off, with the enablement hint, and never consults lineage", async () => {
+    const h = await startRefusal(successorPair, { options: { allowRotationSuccessors: false } })
+    const tool = h.tools.get("worker_report")
+    const res = await tool.execute({ text: REPORT }, { sessionID: "ses_worker" })
+    expect(res.content).toContain(" (or set allowRotationSuccessors to accept a rotation successor)")
+    expect(h.getCalls.length).toBe(0)
+  })
+
+  test("refuses when the successor lacks rotation metadata", async () => {
+    await startRefusal([
+      { id: "ses_succ" },
+      { id: ALLOWED, handoff: { rotatedTo: "ses_succ" }, archived: true },
+    ])
+  })
+
+  test("refuses a malformed rotatedFrom value", async () => {
+    await startRefusal([
+      { id: "ses_succ", handoff: { rotatedFrom: 123 as unknown as string } },
+      { id: ALLOWED, handoff: { rotatedTo: "ses_succ" }, archived: true },
+    ])
+  })
+
+  test("refuses a one-sided pair: rotatedFrom without the matching rotatedTo", async () => {
+    await startRefusal([
+      { id: "ses_succ", handoff: { rotatedFrom: ALLOWED } },
+      { id: ALLOWED, handoff: {}, archived: true },
+    ])
+  })
+
+  test("refuses when the predecessor is not archived", async () => {
+    await startRefusal([
+      { id: "ses_succ", handoff: { rotatedFrom: ALLOWED } },
+      { id: ALLOWED, handoff: { rotatedTo: "ses_succ" } },
+    ])
+  })
+
+  test("refuses when the predecessor is neither allowlisted nor an accepted successor", async () => {
+    await startRefusal([
+      { id: "ses_succ", handoff: { rotatedFrom: "ses_pred" } },
+      { id: "ses_pred", handoff: { rotatedTo: "ses_succ" }, archived: true },
+    ])
+  })
+
+  test("refuses a rotation cycle between two sessions", async () => {
+    await startRefusal([
+      { id: "ses_succ", handoff: { rotatedFrom: "ses_pred", rotatedTo: "ses_pred" }, archived: true },
+      { id: "ses_pred", handoff: { rotatedFrom: "ses_succ", rotatedTo: "ses_succ" }, archived: true },
+    ])
+  })
+
+  test("refuses when the allowlisted root is a sixth hop away", async () => {
+    await startRefusal([
+      { id: "ses_s6", handoff: { rotatedFrom: "ses_s5" } },
+      { id: "ses_s5", handoff: { rotatedFrom: "ses_s4", rotatedTo: "ses_s6" }, archived: true },
+      { id: "ses_s4", handoff: { rotatedFrom: "ses_s3", rotatedTo: "ses_s5" }, archived: true },
+      { id: "ses_s3", handoff: { rotatedFrom: "ses_s2", rotatedTo: "ses_s4" }, archived: true },
+      { id: "ses_s2", handoff: { rotatedFrom: "ses_s1", rotatedTo: "ses_s3" }, archived: true },
+      { id: "ses_s1", handoff: { rotatedFrom: ALLOWED, rotatedTo: "ses_s2" }, archived: true },
+      { id: ALLOWED, handoff: { rotatedTo: "ses_s1" }, archived: true },
+    ])
+  })
+
+  test("refuses when session.get throws", async () => {
+    await startRefusal(successorPair, {
+      getImpl: async () => {
+        throw new Error("session store offline")
+      },
+    })
+  })
+
+  test("refuses when the context has no session.get: lineage never applies", async () => {
+    const h = await startRefusal(successorPair, { omitSessionGet: true })
+    const res = await h.tools.get("worker_report").execute({ text: REPORT }, { sessionID: "ses_worker" })
+    expect(res.content).not.toContain("or set allowRotationSuccessors")
+    expect(h.getCalls.length).toBe(0)
+  })
+
+  test("the run-end watchdog nudges when the coordinator is an accepted successor", async () => {
+    const h = track(
+      await startHarness({
+        options: { allowRotationSuccessors: true },
+        assignments: [makeAssignment({ coordinatorSessionID: "ses_succ" })],
+        sessions: sessionsOf(successorPair),
+      }),
+    )
+    h.stream.push({ type: "session.execution.succeeded", data: { sessionID: "ses_worker" }, durable: { seq: 900 } })
+    await sleep(30)
+    expect(h.prompts.filter((p) => p.sessionID === "ses_worker").length).toBe(1)
+    await sleep(40)
+    const alerts = h.prompts.filter((p) => p.metadata?.workerReporting?.reason === "max_nudges_exceeded")
+    expect(alerts.length).toBe(1)
+    expect(alerts[0].sessionID).toBe("ses_succ")
+    const a = readState(h.statePath).assignments.wa_1
+    expect(a.nudgesSent).toBe(1)
+    expect(a.escalations.map((e) => e.reason)).toEqual(["max_nudges_exceeded"])
   })
 })

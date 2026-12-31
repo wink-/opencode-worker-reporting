@@ -75,6 +75,7 @@ export type ReportingOptions = {
   reconnectMs: number
   maxReportChars: number
   shadow: boolean
+  allowRotationSuccessors: boolean
 }
 
 export type ValidationResult =
@@ -90,6 +91,7 @@ const OPTION_KEYS = new Set([
   "reconnectMs",
   "maxReportChars",
   "shadow",
+  "allowRotationSuccessors",
 ])
 
 function positiveNumber(value: unknown): value is number {
@@ -152,6 +154,9 @@ export function validateOptions(raw: unknown, defaultStatePath: string): Validat
   const shadow = r.shadow === undefined ? true : r.shadow
   if (typeof shadow !== "boolean") errors.push("shadow must be a boolean")
 
+  const allowRotationSuccessors = r.allowRotationSuccessors === undefined ? false : r.allowRotationSuccessors
+  if (typeof allowRotationSuccessors !== "boolean") errors.push("allowRotationSuccessors must be a boolean")
+
   if (errors.length > 0) return { ok: false, errors }
   return {
     ok: true,
@@ -164,6 +169,7 @@ export function validateOptions(raw: unknown, defaultStatePath: string): Validat
       reconnectMs: reconnectMs as number,
       maxReportChars: maxReportChars as number,
       shadow: shadow as boolean,
+      allowRotationSuccessors: allowRotationSuccessors as boolean,
     },
   }
 }

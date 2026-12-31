@@ -51,6 +51,13 @@ assignment/receipt design:
   finalization (on the recovery retry too), and a failing alert never fails the report;
   an alert whose escalation record failed to persist is never resent — the next attempt for the
   same reason restores the record from memory.
+- **Rotation successors:** a coordinator rotation replaces session IDs, which would otherwise kill
+  the reporting channel until a human edits `allowedCoordinators`. With `allowRotationSuccessors`
+  enabled, a successor session of an allowed coordinator is accepted as allowed when the rotation
+  wizard's stamping is intact on both sides (see below). The check is asynchronous and applied on
+  every path that consults the allowlist (new reports, idempotent re-sends, nudges, and all
+  autonomous alerts/sweeps), and any failed lookup, malformed value, cycle, or depth overflow fails
+  closed to not-allowed.
 - **Shadow mode is the default** (`shadow: true`): `worker_report` still sends explicitly and records
   receipts, but autonomous nudges/alerts are only logged (`shadow_would_*`), never sent. Set
   `shadow: false` only after a live shadow pilot and explicit approval.
@@ -70,9 +77,33 @@ assignment/receipt design:
 | `reconnectMs` | `number` | `5000` | Event-stream reconnect delay after stream end/error. |
 | `maxReportChars` | `number` | `20000` | Reject reports larger than this. |
 | `shadow` | `boolean` | `true` | Suppress autonomous nudges/alerts (logs only); explicit `worker_report` still sends. |
+| `allowRotationSuccessors` | `boolean` | `false` | Accept a rotation successor of an allowed coordinator as allowed (see "Rotation successors"). |
 
 Invalid/missing options, unavailable plugin APIs, or a malformed existing state file make setup fail
 closed. Unknown options are rejected.
+
+### Rotation successors
+
+The session rotation wizard stamps both sides of a rotation in session metadata:
+the successor session gets `metadata["opencode.session-handoff"].rotatedFrom` (its predecessor's
+session ID) and the archived predecessor gets `rotatedTo` (its successor's session ID). When
+`allowRotationSuccessors` is on, a coordinator that is not itself allowlisted is still accepted when
+**all** of the following hold, walking predecessors up to five hops (a sixth hop is refused):
+
+- the coordinator session exists and carries a non-empty `rotatedFrom` that differs from its own ID;
+- that predecessor exists and carries `rotatedTo` equal to the coordinator's ID — the pair must be
+  **bidirectional**, so a hand-forged one-sided claim is refused;
+- the predecessor is archived (`time.archived` is set) — a stale or never-completed rotation is
+  refused;
+- the predecessor is itself allowed: in `allowedCoordinators`, or recursively an accepted successor.
+
+The trust reasoning: accepting a successor solely on its own `rotatedFrom` claim would let any
+session self-assert lineage. Requiring the predecessor to carry the matching `rotatedTo` and to be
+archived means both sessions must have been stamped by the same rotation, and only completed
+rotations count. Every failed lookup, thrown error, missing/malformed field, cycle, or depth
+overflow fails closed to not allowed; when the plugin context has no `session.get` API, lineage
+never applies and only the allowlist does. The refusal reason code stays `coordinator_not_allowed`,
+and the `worker_report` refusal text appends a hint to enable the option while it is off.
 
 ## State file
 
@@ -84,7 +115,7 @@ status are persisted. Errors are sanitized/truncated and common secret patterns 
 ## Tests and verification
 
 ```bash
-bun test                              # 49 unit/integration tests
+bun test                              # 64 unit/integration tests
 bun build src/index.ts --target=bun --no-bundle --outfile=/tmp/opencode/worker-reporting-build.js
 bash scripts/isolated-load.sh         # temp OpenCode server; checks /api/plugin active
 ```
@@ -93,7 +124,8 @@ Unit tests use mocked plugin contexts/event streams and temporary state files, c
 validation/state errors, worker_report acceptance/idempotency/refusal/delivery failure, receipt
 events and cancellation alerts (post-receipt and buffered before the receipt exists, including
 shadow mode, a failing alert, the persistence-recovery retry, the coordinator allowlist and
-watchdog interplay), cancellation-alert reconciliation in the sweep and restoration of an alert
+watchdog interplay), rotation-successor lineage (end-to-end routing, chains, depth limit, and
+fail-closed refusals), cancellation-alert reconciliation in the sweep and restoration of an alert
 record lost to a failed state write, grace/nudge/escalation/no-loop, report-before/after-grace
 suppression, duplicate end events, failed/interrupted no auto-wake, two-worker isolation, deadline
 sweep, shadow mode, reload reconciliation, status filtering/overdue/failed sends, and stream failure

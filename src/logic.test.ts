@@ -100,6 +100,16 @@ describe("validateOptions", () => {
     expect(validateOptions({ allowedCoordinators: ["ses_c"], bogus: true }, "/x").ok).toBe(false)
     expect(validateOptions({ allowedCoordinators: ["ses_c"], maxReportChars: 1.2 }, "/x").ok).toBe(false)
   })
+
+  test("allowRotationSuccessors is optional, defaults to false, and is type-checked", () => {
+    const on = validateOptions({ allowedCoordinators: ["ses_c"], allowRotationSuccessors: true }, "/x")
+    expect(on.ok).toBe(true)
+    if (on.ok) expect(on.options.allowRotationSuccessors).toBe(true)
+    const off = validateOptions({ allowedCoordinators: ["ses_c"] }, "/x")
+    expect(off.ok).toBe(true)
+    if (off.ok) expect(off.options.allowRotationSuccessors).toBe(false)
+    expect(validateOptions({ allowedCoordinators: ["ses_c"], allowRotationSuccessors: "yes" }, "/x").ok).toBe(false)
+  })
 })
 
 describe("state store", () => {

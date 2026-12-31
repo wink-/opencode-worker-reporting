@@ -15,7 +15,7 @@ status: draft
 | Component | Responsibility | Location |
 | --- | --- | --- |
 | State store | Atomic 0600 JSON writes, validation, assignment/report/receipt helpers | `src/logic.ts` |
-| Plugin tools | `worker_report` (caller/target from registry, idempotency, allowlist) and `worker_report_status` | `src/index.ts` |
+| Plugin tools | `worker_report` (caller/target from registry, idempotency, allowlist, rotation lineage) and `worker_report_status` | `src/index.ts` |
 | Watchdog | Grace nudges, max-nudge escalation, run-failure/interruption alerts, deadline sweep, reload reconciliation, stream reconnect | `src/index.ts` |
 | Shared registry | `worker-session` registers assignments and reassignments; one open assignment per worker | `~/lab/bin/worker-session` |
 
@@ -48,6 +48,20 @@ buffered path. The reconciliation runs once per assignment per process; an attem
 (sent or failed) is never repeated. Alerts attempted in this process are kept in memory with their
 record: a later attempt for the same reason never resends, but restores the record when its state
 write had failed, so dedupe stays exact across a restart.
+
+# Coordinator allowlist and rotation successors
+
+`allowedCoordinators` is the security allowlist of coordinator session IDs; every send path (new
+reports, idempotent re-sends, nudges, autonomous alerts, sweep reconciliation) consults it
+asynchronously and records a deduped `coordinator_not_allowed` escalation when it refuses. A
+coordinator rotation replaces session IDs, so with `allowRotationSuccessors` enabled the check also
+accepts a rotation successor of an allowed coordinator: the session-rotation wizard stamps
+`metadata["opencode.session-handoff"]` with `rotatedFrom` on the successor and `rotatedTo` on the
+predecessor. Lineage is accepted only when the pair is bidirectional, the predecessor is archived
+(`time.archived`), and the predecessor is itself allowed (allowlisted or recursively, at most five
+hops up; a sixth hop is refused). Every failed lookup, thrown error, missing/malformed field,
+cycle, or depth overflow fails closed; without a `session.get` API in the plugin context, lineage
+never applies and only the allowlist does.
 
 # Boundaries
 

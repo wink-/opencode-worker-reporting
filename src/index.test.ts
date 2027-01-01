@@ -67,6 +67,8 @@ function makeStream() {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
+// Registered a minute before now with a minute left, so the default deadline share for the first
+// nudge (25 % of the window) has already elapsed and the watchdog tests keep grace-only timing.
 function makeAssignment(overrides: Partial<Assignment> = {}): Assignment {
   const now = Date.now()
   return {
@@ -74,7 +76,7 @@ function makeAssignment(overrides: Partial<Assignment> = {}): Assignment {
     coordinatorSessionID: "ses_coord",
     workerSessionID: "ses_worker",
     title: "Test task",
-    createdAt: now,
+    createdAt: now - 60000,
     updatedAt: now,
     deadlineAt: now + 60000,
     status: "open",
@@ -91,10 +93,17 @@ function seedState(path: string, assignments: Assignment[]) {
   writeState(path, state)
 }
 
+// An assignment whose deadline is `ms` away (registered a minute ago): the max-nudge escalation,
+// which waits for the deadline, becomes observable within a test tick.
+function nearDeadline(ms: number): Assignment {
+  return makeAssignment({ deadlineAt: Date.now() + ms })
+}
+
 type SessionRecord = {
   id: string
+  parentID?: string
   metadata?: Record<string, unknown>
-  time?: { archived?: number | string | boolean }
+  time?: { archived?: number | string | boolean; busy?: number; idle?: number }
 }
 
 type HarnessOpts = {
@@ -105,6 +114,8 @@ type HarnessOpts = {
   sessions?: Record<string, SessionRecord>
   getImpl?: (input: { sessionID: string }, sessions: Map<string, SessionRecord>) => Promise<unknown>
   omitSessionGet?: boolean
+  // Without listImpl the context has no session.list, as on an OpenCode without the parent-link lookup.
+  listImpl?: (input: { parentID?: string; limit?: number }) => Promise<unknown>
 }
 
 function makeHarnessBase(opts: HarnessOpts = {}) {
@@ -114,6 +125,7 @@ function makeHarnessBase(opts: HarnessOpts = {}) {
   const stream = makeStream()
   const prompts: any[] = []
   const getCalls: Array<{ sessionID: string }> = []
+  const listCalls: Array<{ parentID?: string; limit?: number }> = []
   const sessions = new Map<string, SessionRecord>(Object.entries(opts.sessions ?? {}))
   const tools = new Map<string, any>()
   const subscribeCalls: any[] = []
@@ -137,6 +149,12 @@ function makeHarnessBase(opts: HarnessOpts = {}) {
       const record = sessions.get(input?.sessionID)
       if (!record) throw new Error(`session not found: ${input?.sessionID}`)
       return record
+    }
+  }
+  if (opts.listImpl) {
+    sessionApi.list = async (input: { parentID?: string; limit?: number }) => {
+      listCalls.push(input)
+      return opts.listImpl!(input)
     }
   }
   const ctx: any = {
@@ -174,6 +192,7 @@ function makeHarnessBase(opts: HarnessOpts = {}) {
     stream,
     prompts,
     getCalls,
+    listCalls,
     sessions,
     tools,
     subscribeCalls,
@@ -761,8 +780,8 @@ describe("cancellation alert reconciliation (sweep)", () => {
 })
 
 describe("watchdog and assignment isolation", () => {
-  test("run end nudges once, then escalates once, with no loop", async () => {
-    const h = track(await startHarness({ assignments: [makeAssignment()] }))
+  test("run end nudges once, then escalates once at the deadline, with no loop", async () => {
+    const h = track(await startHarness({ assignments: [nearDeadline(70)] }))
     h.stream.push({ type: "session.execution.succeeded", data: { sessionID: "ses_worker" }, durable: { seq: 1 } })
     await sleep(25)
     const nudges = h.prompts.filter((p) => p.sessionID === "ses_worker")
@@ -772,11 +791,15 @@ describe("watchdog and assignment isolation", () => {
     let a = readState(h.statePath).assignments.wa_1
     expect(a.nudgesSent).toBe(1)
     await sleep(25)
+    // The nudge budget is spent before the deadline: no escalation yet.
+    expect(h.prompts.filter((p) => p.sessionID === "ses_coord").length).toBe(0)
+    await sleep(70)
     const alerts = h.prompts.filter((p) => p.sessionID === "ses_coord")
     expect(alerts.length).toBe(1)
     expect(alerts[0].metadata.workerReporting.reason).toBe("max_nudges_exceeded")
     expect(alerts[0].text).toContain("wa_1")
     a = readState(h.statePath).assignments.wa_1
+    expect(a.status).toBe("expired")
     expect(a.escalations.map((e) => e.reason)).toEqual(["max_nudges_exceeded"])
     await sleep(30)
     expect(h.prompts.length).toBe(2)
@@ -806,7 +829,7 @@ describe("watchdog and assignment isolation", () => {
   test("duplicate end events are ignored and failed/interrupted never auto-wake", async () => {
     const h = track(
       await startHarness({
-        assignments: [makeAssignment(), makeAssignment({ id: "wa_2", workerSessionID: "ses_worker2" })],
+        assignments: [nearDeadline(70), makeAssignment({ id: "wa_2", workerSessionID: "ses_worker2" })],
       }),
     )
     const evt = { type: "session.execution.succeeded", data: { sessionID: "ses_worker" }, durable: { seq: 20 } }
@@ -814,7 +837,7 @@ describe("watchdog and assignment isolation", () => {
     h.stream.push(evt)
     await sleep(22)
     expect(h.prompts.filter((p) => p.sessionID === "ses_worker").length).toBe(1)
-    await sleep(25)
+    await sleep(60)
     expect(h.prompts.filter((p) => p.metadata?.workerReporting?.reason === "max_nudges_exceeded").length).toBe(1)
 
     h.stream.push({ type: "session.execution.failed", data: { sessionID: "ses_worker2" }, durable: { seq: 21 } })
@@ -831,7 +854,7 @@ describe("watchdog and assignment isolation", () => {
       await startHarness({
         assignments: [
           makeAssignment({ id: "wa_a", workerSessionID: "ses_a" }),
-          makeAssignment({ id: "wa_b", workerSessionID: "ses_b" }),
+          makeAssignment({ id: "wa_b", workerSessionID: "ses_b", deadlineAt: Date.now() + 70 }),
         ],
       }),
     )
@@ -844,7 +867,7 @@ describe("watchdog and assignment isolation", () => {
     await sleep(22)
     expect(h.prompts.filter((p) => p.sessionID === "ses_b").length).toBe(1)
     expect(h.prompts.filter((p) => p.sessionID === "ses_a").length).toBe(0)
-    await sleep(25)
+    await sleep(65)
     state = readState(h.statePath)
     expect(state.assignments.wa_b.escalations.map((e) => e.reason)).toEqual(["max_nudges_exceeded"])
   })
@@ -886,9 +909,9 @@ describe("watchdog and assignment isolation", () => {
   })
 
   test("shadow mode suppresses autonomous nudges/alerts but worker_report still works", async () => {
-    const h = track(await startHarness({ assignments: [makeAssignment()], options: { shadow: true } }))
+    const h = track(await startHarness({ assignments: [nearDeadline(70)], options: { shadow: true } }))
     h.stream.push({ type: "session.execution.succeeded", data: { sessionID: "ses_worker" }, durable: { seq: 50 } })
-    await sleep(45)
+    await sleep(110)
     expect(h.prompts.length).toBe(0)
     expect(h.logs.some((l) => l.includes("shadow_would_nudge"))).toBe(true)
     expect(h.logs.some((l) => l.includes("shadow_would_escalate"))).toBe(true)
@@ -1021,6 +1044,148 @@ describe("watchdog and assignment isolation", () => {
     expect(status.stream.errorCount).toBeGreaterThanOrEqual(1)
     expect(status.stream.lastError).toBe("stream broken")
     expect(status.stream.connected).toBe(true)
+  })
+})
+
+describe("nudge timing and delegating workers", () => {
+  const RUN_END = { type: "session.execution.succeeded", data: { sessionID: "ses_worker" }, durable: { seq: 800 } }
+  const workerPrompts = (h: { prompts: any[] }) => h.prompts.filter((p) => p.sessionID === "ses_worker")
+  const coordinatorPrompts = (h: { prompts: any[] }) => h.prompts.filter((p) => p.sessionID === "ses_coord")
+  const busyChild = (): SessionRecord => {
+    const now = Date.now()
+    return { id: "ses_child", parentID: "ses_worker", time: { busy: now, idle: now - 1000 } }
+  }
+  const endRun = (child: SessionRecord) => {
+    // busy persists after the run; idle is set when the execution ends, so busy <= idle means idle.
+    const ended = Date.now()
+    child.time = { busy: ended - 5000, idle: ended }
+  }
+
+  test("a worker idle with a busy child is not nudged; it is nudged once the child is idle", async () => {
+    const child = busyChild()
+    const h = track(
+      await startHarness({
+        assignments: [makeAssignment()],
+        listImpl: async (input) => ({ data: input.parentID === "ses_worker" ? [child] : [], cursor: {} }),
+      }),
+    )
+    h.stream.push(RUN_END)
+    await sleep(60)
+    expect(workerPrompts(h).length).toBe(0)
+    expect(coordinatorPrompts(h).length).toBe(0)
+    expect(h.listCalls.length).toBeGreaterThan(0)
+    expect(h.listCalls.every((c) => c.parentID === "ses_worker")).toBe(true)
+    expect(h.logs.some((l) => l.includes("nudge_deferred") && l.includes("busy_children"))).toBe(true)
+    endRun(child)
+    await sleep(45)
+    expect(workerPrompts(h).length).toBe(1)
+    expect(readState(h.statePath).assignments.wa_1.nudgesSent).toBe(1)
+    // The escalation waits for the deadline.
+    expect(coordinatorPrompts(h).length).toBe(0)
+  })
+
+  test("the first nudge waits for the default share of the deadline (25 %)", async () => {
+    const now = Date.now()
+    const h = track(await startHarness({ assignments: [makeAssignment({ createdAt: now, deadlineAt: now + 200 })] }))
+    h.stream.push(RUN_END)
+    // Grace (15ms) has passed, a quarter of the window (50ms) has not.
+    await sleep(35)
+    expect(h.prompts.length).toBe(0)
+    expect(h.logs.some((l) => l.includes("nudge_deferred") && l.includes("deadline_share"))).toBe(true)
+    await sleep(70)
+    expect(workerPrompts(h).length).toBe(1)
+    expect(coordinatorPrompts(h).length).toBe(0)
+  })
+
+  test("no escalation before the deadline; one after it when the report is still missing", async () => {
+    const h = track(await startHarness({ assignments: [nearDeadline(80)] }))
+    h.stream.push(RUN_END)
+    await sleep(45)
+    expect(workerPrompts(h).length).toBe(1)
+    expect(coordinatorPrompts(h).length).toBe(0)
+    expect(readState(h.statePath).assignments.wa_1.status).toBe("open")
+    await sleep(80)
+    const alerts = coordinatorPrompts(h)
+    expect(alerts.length).toBe(1)
+    expect(alerts[0].metadata.workerReporting.reason).toBe("max_nudges_exceeded")
+    const a = readState(h.statePath).assignments.wa_1
+    expect(a.status).toBe("expired")
+    expect(a.escalations.map((e) => e.reason)).toEqual(["max_nudges_exceeded"])
+    await sleep(60)
+    expect(h.prompts.length).toBe(2)
+  })
+
+  test("the deadline sweep raises max_nudges_exceeded once when the nudge budget was already spent", async () => {
+    const past = Date.now() - 1000
+    const h = track(
+      await startHarness({
+        assignments: [makeAssignment({ createdAt: past - 60000, deadlineAt: past, nudgesSent: 1 })],
+        options: { sweepMs: 15 },
+      }),
+    )
+    await sleep(40)
+    expect(readState(h.statePath).assignments.wa_1.status).toBe("expired")
+    const alerts = coordinatorPrompts(h)
+    expect(alerts.length).toBe(1)
+    expect(alerts[0].metadata.workerReporting.reason).toBe("max_nudges_exceeded")
+  })
+
+  test("minNudgeFraction: 0 keeps the old timing: nudge at run end plus grace", async () => {
+    const now = Date.now()
+    const h = track(
+      await startHarness({
+        assignments: [makeAssignment({ createdAt: now, deadlineAt: now + 60000 })],
+        options: { minNudgeFraction: 0 },
+      }),
+    )
+    h.stream.push(RUN_END)
+    await sleep(30)
+    expect(workerPrompts(h).length).toBe(1)
+    expect(coordinatorPrompts(h).length).toBe(0)
+  })
+
+  test("a report still closes the assignment while the nudge is deferred for busy children", async () => {
+    const child = busyChild()
+    const h = track(
+      await startHarness({
+        assignments: [nearDeadline(80)],
+        listImpl: async () => ({ data: [child], cursor: {} }),
+      }),
+    )
+    h.stream.push(RUN_END)
+    await sleep(30)
+    const res = JSON.parse((await h.tools.get("worker_report").execute({ text: REPORT }, { sessionID: "ses_worker" })).content)
+    expect(res.ok).toBe(true)
+    endRun(child)
+    await sleep(110)
+    const a = readState(h.statePath).assignments.wa_1
+    expect(a.status).toBe("reported")
+    expect(a.escalations).toEqual([])
+    expect(h.prompts.length).toBe(1)
+    expect(h.prompts[0].sessionID).toBe("ses_coord")
+  })
+
+  test("without session.list the parent link is unreadable: logged, and the nudge keeps today's timing", async () => {
+    const h = track(await startHarness({ assignments: [makeAssignment()] }))
+    h.stream.push(RUN_END)
+    await sleep(30)
+    expect(workerPrompts(h).length).toBe(1)
+    expect(h.logs.some((l) => l.includes("child_sessions_unreadable"))).toBe(true)
+  })
+
+  test("a failing session.list falls back the same way", async () => {
+    const h = track(
+      await startHarness({
+        assignments: [makeAssignment()],
+        listImpl: async () => {
+          throw new Error("session list unavailable")
+        },
+      }),
+    )
+    h.stream.push(RUN_END)
+    await sleep(30)
+    expect(workerPrompts(h).length).toBe(1)
+    expect(h.logs.some((l) => l.includes("child_sessions_unreadable"))).toBe(true)
   })
 })
 
@@ -1215,14 +1380,14 @@ describe("rotation successors", () => {
     const h = track(
       await startHarness({
         options: { allowRotationSuccessors: true },
-        assignments: [makeAssignment({ coordinatorSessionID: "ses_succ" })],
+        assignments: [makeAssignment({ coordinatorSessionID: "ses_succ", deadlineAt: Date.now() + 70 })],
         sessions: sessionsOf(successorPair),
       }),
     )
     h.stream.push({ type: "session.execution.succeeded", data: { sessionID: "ses_worker" }, durable: { seq: 900 } })
     await sleep(30)
     expect(h.prompts.filter((p) => p.sessionID === "ses_worker").length).toBe(1)
-    await sleep(40)
+    await sleep(85)
     const alerts = h.prompts.filter((p) => p.metadata?.workerReporting?.reason === "max_nudges_exceeded")
     expect(alerts.length).toBe(1)
     expect(alerts[0].sessionID).toBe("ses_succ")

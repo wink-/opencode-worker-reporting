@@ -8,10 +8,13 @@ import {
   buildAlertText,
   buildNudgeText,
   buildStatusSummary,
+  countBusyChildren,
   emptyState,
   finalizeReportAccepted,
   hashText,
+  isSessionBusy,
   needsCancellationAlert,
+  nudgeNotBefore,
   readState,
   recordFailedSend,
   recordInboxStatus,
@@ -109,6 +112,60 @@ describe("validateOptions", () => {
     expect(off.ok).toBe(true)
     if (off.ok) expect(off.options.allowRotationSuccessors).toBe(false)
     expect(validateOptions({ allowedCoordinators: ["ses_c"], allowRotationSuccessors: "yes" }, "/x").ok).toBe(false)
+  })
+
+  test("minNudgeFraction is optional, defaults to 0.25, and must be a number in [0, 1)", () => {
+    const dflt = validateOptions({ allowedCoordinators: ["ses_c"] }, "/x")
+    expect(dflt.ok).toBe(true)
+    if (dflt.ok) expect(dflt.options.minNudgeFraction).toBe(0.25)
+    for (const value of [0, 0.5, 0.99]) {
+      const res = validateOptions({ allowedCoordinators: ["ses_c"], minNudgeFraction: value }, "/x")
+      expect(res.ok).toBe(true)
+      if (res.ok) expect(res.options.minNudgeFraction).toBe(value)
+    }
+    for (const value of [-0.01, 1, 1.5, "0.25", NaN, Infinity, null]) {
+      expect(validateOptions({ allowedCoordinators: ["ses_c"], minNudgeFraction: value }, "/x").ok).toBe(false)
+    }
+  })
+})
+
+describe("nudge timing helpers", () => {
+  test("nudgeNotBefore is the share of the created-to-deadline window; 0 never defers", () => {
+    const assignment = { createdAt: 1000, deadlineAt: 5000 }
+    expect(nudgeNotBefore(assignment, 0.25)).toBe(2000)
+    expect(nudgeNotBefore(assignment, 0.5)).toBe(3000)
+    expect(nudgeNotBefore(assignment, 0)).toBe(1000)
+    // A window that is not positive never defers.
+    expect(nudgeNotBefore({ createdAt: 5000, deadlineAt: 5000 }, 0.25)).toBe(5000)
+    expect(nudgeNotBefore({ createdAt: 6000, deadlineAt: 5000 }, 0.25)).toBe(6000)
+  })
+
+  test("a session is busy while its latest execution runs: busy > idle, or a start without an end", () => {
+    expect(isSessionBusy({ time: { busy: 2000, idle: 1000 } })).toBe(true)
+    expect(isSessionBusy({ time: { busy: 2000 } })).toBe(true)
+    expect(isSessionBusy({ time: { busy: 1000, idle: 2000 } })).toBe(false) // busy persists after the run
+    expect(isSessionBusy({ time: { busy: 2000, idle: 2000 } })).toBe(false)
+    expect(isSessionBusy({ time: { idle: 2000 } })).toBe(false)
+    expect(isSessionBusy({ time: {} })).toBe(false)
+    expect(isSessionBusy({ time: { busy: "2000", idle: 1000 } })).toBe(false)
+    expect(isSessionBusy({ time: { busy: 2000, idle: 1000, archived: 3000 } })).toBe(false)
+    expect(isSessionBusy({})).toBe(false)
+    expect(isSessionBusy(undefined)).toBe(false)
+  })
+
+  test("countBusyChildren counts busy sessions linked to the parent; an unexpected shape is unreadable", () => {
+    const list = { data: [
+      { id: "c_busy", parentID: "ses_w", time: { busy: 2000, idle: 1000 } },
+      { id: "c_idle", parentID: "ses_w", time: { busy: 1000, idle: 2000 } },
+      { id: "c_other", parentID: "ses_other", time: { busy: 2000, idle: 1000 } },
+      { id: "c_noparent", time: { busy: 2000, idle: 1000 } }, // trusted: the lookup asked for this parent
+    ] }
+    expect(countBusyChildren(list, "ses_w")).toBe(2)
+    expect(countBusyChildren({ data: [] }, "ses_w")).toBe(0)
+    expect(countBusyChildren({ data: [{ id: "c", parentID: "ses_w", time: { busy: 1000, idle: 2000 } }] }, "ses_w")).toBe(0)
+    expect(countBusyChildren({}, "ses_w")).toBeNull()
+    expect(countBusyChildren({ data: "nope" }, "ses_w")).toBeNull()
+    expect(countBusyChildren(null, "ses_w")).toBeNull()
   })
 })
 

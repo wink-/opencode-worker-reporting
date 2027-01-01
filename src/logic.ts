@@ -76,6 +76,7 @@ export type ReportingOptions = {
   maxReportChars: number
   shadow: boolean
   allowRotationSuccessors: boolean
+  minNudgeFraction: number
 }
 
 export type ValidationResult =
@@ -92,6 +93,7 @@ const OPTION_KEYS = new Set([
   "maxReportChars",
   "shadow",
   "allowRotationSuccessors",
+  "minNudgeFraction",
 ])
 
 function positiveNumber(value: unknown): value is number {
@@ -157,6 +159,16 @@ export function validateOptions(raw: unknown, defaultStatePath: string): Validat
   const allowRotationSuccessors = r.allowRotationSuccessors === undefined ? false : r.allowRotationSuccessors
   if (typeof allowRotationSuccessors !== "boolean") errors.push("allowRotationSuccessors must be a boolean")
 
+  const minNudgeFraction = r.minNudgeFraction === undefined ? 0.25 : r.minNudgeFraction
+  if (
+    typeof minNudgeFraction !== "number" ||
+    !Number.isFinite(minNudgeFraction) ||
+    minNudgeFraction < 0 ||
+    minNudgeFraction >= 1
+  ) {
+    errors.push("minNudgeFraction must be a number from 0 (inclusive) to below 1")
+  }
+
   if (errors.length > 0) return { ok: false, errors }
   return {
     ok: true,
@@ -170,6 +182,7 @@ export function validateOptions(raw: unknown, defaultStatePath: string): Validat
       maxReportChars: maxReportChars as number,
       shadow: shadow as boolean,
       allowRotationSuccessors: allowRotationSuccessors as boolean,
+      minNudgeFraction: minNudgeFraction as number,
     },
   }
 }
@@ -383,6 +396,53 @@ export function hasEscalation(assignment: Assignment, reason: string): boolean {
 }
 
 export const REPORT_DELIVERY_CANCELLED = "report_delivery_cancelled"
+
+export const MAX_NUDGES_EXCEEDED = "max_nudges_exceeded"
+export const DEADLINE_EXPIRED = "deadline_expired"
+
+// Earliest time a first nudge may be sent: the share minNudgeFraction of the assignment window
+// (created → deadline). A worker that goes idle before that is usually between turns. A share of 0
+// keeps the nudge at run end + grace; a window that is not positive never defers.
+export function nudgeNotBefore(
+  assignment: Pick<Assignment, "createdAt" | "deadlineAt">,
+  minNudgeFraction: number,
+): number {
+  const window = assignment.deadlineAt - assignment.createdAt
+  if (!(window > 0)) return assignment.createdAt
+  return assignment.createdAt + minNudgeFraction * window
+}
+
+export type SessionInfoLike = { parentID?: unknown; time?: { busy?: unknown; idle?: unknown; archived?: unknown } }
+
+// A session is busy while its most recent execution runs. On OpenCode 2.7.0 `time.busy` is the start
+// of the most recent execution and persists after it ends, while `time.idle` is the end of the most
+// recent completed execution, so busy means `busy > idle` (or a start that has no end yet).
+export function isSessionBusy(session: SessionInfoLike | null | undefined): boolean {
+  const time = session?.time
+  if (!time || time.archived) return false
+  const busy = time.busy
+  if (typeof busy !== "number" || !Number.isFinite(busy)) return false
+  const idle = time.idle
+  if (typeof idle !== "number" || !Number.isFinite(idle)) return true
+  return busy > idle
+}
+
+// Counts the busy child sessions in a `session.list({ parentID })` response. OpenCode links a
+// subagent session to its parent by `parentID`. Items that name a different parent are skipped;
+// items without a `parentID` are trusted, since the lookup asked for this parent. Returns null when
+// the response does not have the expected shape (the parent link cannot be read).
+export function countBusyChildren(response: unknown, parentID: string): number | null {
+  const data = (response as { data?: unknown } | null)?.data
+  if (!Array.isArray(data)) return null
+  let busy = 0
+  for (const item of data) {
+    if (!item || typeof item !== "object") continue
+    const parent = (item as { parentID?: unknown }).parentID
+    if (parent !== undefined && parent !== null && parent !== parentID) continue
+    if (isSessionBusy(item as SessionInfoLike)) busy += 1
+  }
+  return busy
+}
 
 // A cancelled, undelivered report owes the coordinator exactly one cancellation alert. True when the
 // assignment records the cancellation but no alert attempt (sent or failed) is on record, which is

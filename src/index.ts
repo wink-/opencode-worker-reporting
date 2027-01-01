@@ -7,12 +7,16 @@ import {
   buildAlertText,
   buildNudgeText,
   buildStatusSummary,
+  countBusyChildren,
+  DEADLINE_EXPIRED,
   finalizeReportAccepted,
   findAssignmentByReportInbox,
   hasEscalation,
   hashText,
   isOpen,
+  MAX_NUDGES_EXCEEDED,
   needsCancellationAlert,
+  nudgeNotBefore,
   openAssignmentsForWorker,
   readState,
   recordFailedSend,
@@ -40,6 +44,11 @@ type SessionPromptInput = {
   id?: string | null
 }
 
+type SessionListInput = {
+  parentID?: string
+  limit?: number
+}
+
 type Ctx = {
   options?: unknown
   event?: {
@@ -48,6 +57,7 @@ type Ctx = {
   session?: {
     prompt(input: SessionPromptInput): Promise<unknown>
     get?(input: { sessionID: string }): Promise<unknown>
+    list?(input?: SessionListInput): Promise<unknown>
   }
   tool?: {
     transform(callback: (editor: { add(tool: any): void }) => void): Promise<{ dispose?: () => void | Promise<void> }>
@@ -271,6 +281,92 @@ export default Plugin.define({
       graceTimers.set(assignmentID, timer)
     }
 
+    // Longest single wait before the grace handler re-checks a deferred nudge or a pending
+    // escalation: a deadline hours or days away is re-checked at most this often, so a timer can
+    // never overflow its 32-bit range.
+    const MAX_GRACE_DELAY_MS = 60 * 60 * 1000
+    function scheduleGraceWithin(assignmentID: string, delayMs: number) {
+      scheduleGrace(assignmentID, Math.min(Math.max(delayMs, 0), MAX_GRACE_DELAY_MS))
+    }
+
+    // The nudge budget is spent (sent, or simulated in shadow mode) and the report is still missing.
+    function nudgeBudgetExhausted(assignment: Assignment): boolean {
+      return Math.max(assignment.nudgesSent, shadowProgress.get(assignment.id) ?? 0) >= options.maxNudges
+    }
+
+    type NudgeDeferral = {
+      reason: "deadline_share" | "busy_children"
+      retryMs: number
+      busyChildren?: number
+    }
+
+    // Why a nudge is not sent yet, or null when the worker may be nudged now: (1) the first nudge
+    // waits for minNudgeFraction of the assignment window, since a worker that goes idle early is
+    // usually between turns; (2) a worker that delegates to subagents is idle between its own turns
+    // while its children run. OpenCode links a child session to its parent by `parentID`, so the
+    // worker is still working while any session whose parentID is the worker is busy
+    // (`time.busy > time.idle`). When the parent link cannot be read (no session.list, a failed
+    // lookup, an unexpected response) this falls back to the plain grace timing and logs why.
+    async function nudgeDeferral(assignment: Assignment, now: number): Promise<NudgeDeferral | null> {
+      const notBefore = nudgeNotBefore(assignment, options.minNudgeFraction)
+      if (now < notBefore) return { reason: "deadline_share", retryMs: notBefore - now }
+      const list = context.session?.list
+      const unreadable = (reason: string, error?: unknown) =>
+        log("child_sessions_unreadable", {
+          assignment: assignment.id,
+          worker: assignment.workerSessionID,
+          reason,
+          ...(error === undefined ? {} : { error: sanitizeError(error) }),
+        })
+      if (typeof list !== "function") {
+        unreadable("no_session_list")
+        return null
+      }
+      let busyChildren: number | null
+      try {
+        busyChildren = countBusyChildren(await list({ parentID: assignment.workerSessionID }), assignment.workerSessionID)
+      } catch (error) {
+        unreadable("list_failed", error)
+        return null
+      }
+      if (busyChildren === null) {
+        unreadable("unexpected_response")
+        return null
+      }
+      if (busyChildren > 0) return { reason: "busy_children", retryMs: options.graceMs, busyChildren }
+      return null
+    }
+
+    function logNudgeDeferred(assignment: Assignment, deferred: NudgeDeferral): void {
+      log("nudge_deferred", {
+        assignment: assignment.id,
+        worker: assignment.workerSessionID,
+        reason: deferred.reason,
+        retryMs: Math.round(deferred.retryMs),
+        ...(deferred.busyChildren === undefined ? {} : { busyChildren: deferred.busyChildren }),
+      })
+    }
+
+    // Expires an overdue open assignment with exactly one coordinator alert: the nudge escalation
+    // when the worker already spent its nudge budget and still has not reported, the plain deadline
+    // expiry otherwise. Shared by the deadline sweep and the grace path (which also reaches the
+    // deadline); the alert dedupes by reason, so the assignment alerts once whichever runs first.
+    async function expireOverdue(state: ReportingState, assignment: Assignment, now: number): Promise<void> {
+      const reason = nudgeBudgetExhausted(assignment) ? MAX_NUDGES_EXCEEDED : DEADLINE_EXPIRED
+      assignment.status = "expired"
+      assignment.updatedAt = now
+      clearGraceTimer(assignment.id)
+      shadowProgress.delete(assignment.id)
+      log("assignment_expired", { assignment: assignment.id, worker: assignment.workerSessionID })
+      if (options.shadow) {
+        log("shadow_would_alert", { assignment: assignment.id, worker: assignment.workerSessionID, reason })
+      } else if (await recordDisallowedCoordinator(state, assignment, now, "deadline_expired")) {
+        // recorded local blocked escalation; no outbound alert
+      } else {
+        await sendCoordinatorAlertLocked(state, assignment, reason, undefined, now)
+      }
+    }
+
     async function sendCoordinatorAlertLocked(
       state: ReportingState,
       assignment: Assignment,
@@ -338,20 +434,40 @@ export default Plugin.define({
         const now = Date.now()
         if (await recordDisallowedCoordinator(state, assignment, now, "nudge")) return
         if (options.shadow) {
+          // Simulate the active path: a nudge once the gates pass, escalation only at the deadline.
           const simulated = Math.max(assignment.nudgesSent, shadowProgress.get(assignment.id) ?? 0)
-          const action = simulated < options.maxNudges ? "nudge" : "escalate"
-          log("shadow_would_" + action, {
-            assignment: assignment.id,
-            worker: assignment.workerSessionID,
-            nudgesSent: simulated,
-          })
-          if (action === "nudge") {
+          if (simulated < options.maxNudges) {
+            const deferred = await nudgeDeferral(assignment, now)
+            if (deferred) {
+              logNudgeDeferred(assignment, deferred)
+              scheduleGraceWithin(assignment.id, deferred.retryMs)
+              return
+            }
+            log("shadow_would_nudge", {
+              assignment: assignment.id,
+              worker: assignment.workerSessionID,
+              nudgesSent: simulated,
+            })
             shadowProgress.set(assignment.id, simulated + 1)
             scheduleGrace(assignment.id, options.graceMs)
+          } else if (now >= assignment.deadlineAt) {
+            log("shadow_would_escalate", {
+              assignment: assignment.id,
+              worker: assignment.workerSessionID,
+              nudgesSent: simulated,
+            })
+          } else {
+            scheduleGraceWithin(assignment.id, assignment.deadlineAt - now)
           }
           return
         }
         if (assignment.nudgesSent < options.maxNudges) {
+          const deferred = await nudgeDeferral(assignment, now)
+          if (deferred) {
+            logNudgeDeferred(assignment, deferred)
+            scheduleGraceWithin(assignment.id, deferred.retryMs)
+            return
+          }
           try {
             await context.session!.prompt({
               sessionID: assignment.workerSessionID,
@@ -373,8 +489,13 @@ export default Plugin.define({
             log("nudge_failed", { assignment: assignment.id, worker: assignment.workerSessionID, error: msg })
             await sendCoordinatorAlertLocked(state, assignment, "nudge_failed", msg, now)
           }
+        } else if (now < assignment.deadlineAt) {
+          // Nudge budget spent: the escalation waits for the deadline, so the coordinator is not
+          // alerted minutes into a long assignment. Re-check when the deadline passes.
+          scheduleGraceWithin(assignment.id, assignment.deadlineAt - now)
         } else {
-          await sendCoordinatorAlertLocked(state, assignment, "max_nudges_exceeded", undefined, now)
+          await expireOverdue(state, assignment, now)
+          persistStateSafe(state, now, "deadline")
         }
       })
     }
@@ -386,19 +507,8 @@ export default Plugin.define({
         let changed = false
         for (const assignment of Object.values(state.assignments)) {
           if (assignment.status !== "open" || assignment.deadlineAt > now) continue
-          assignment.status = "expired"
-          assignment.updatedAt = now
           changed = true
-          clearGraceTimer(assignment.id)
-          shadowProgress.delete(assignment.id)
-          log("assignment_expired", { assignment: assignment.id, worker: assignment.workerSessionID })
-          if (options.shadow) {
-            log("shadow_would_alert", { assignment: assignment.id, worker: assignment.workerSessionID, reason: "deadline_expired" })
-          } else if (await recordDisallowedCoordinator(state, assignment, now, "deadline_expired")) {
-            // recorded local blocked escalation; no outbound alert
-          } else {
-            await sendCoordinatorAlertLocked(state, assignment, "deadline_expired", undefined, now)
-          }
+          await expireOverdue(state, assignment, now)
         }
         // A cancellation alert can be missing when the receipt was persisted before the alert and the
         // plugin stopped in between, when the alert's own state write failed, or under a version that
@@ -798,6 +908,7 @@ export default Plugin.define({
       coordinators: options.allowedCoordinators.length,
       graceMs: options.graceMs,
       maxNudges: options.maxNudges,
+      minNudgeFraction: options.minNudgeFraction,
       sweepMs: options.sweepMs,
     })
 

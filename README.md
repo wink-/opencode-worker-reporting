@@ -29,11 +29,12 @@ assignment/receipt design:
 - Watchdog (event stream + sweep):
   - on `session.execution.succeeded` for an open assignment: schedule grace; at grace send at most
     `maxNudges` nudges to the worker (telling it to use `worker_report`), then one deduped coordinator
-    alert (`max_nudges_exceeded`); failed nudge records `failedSends`/`lastError` and sends one
-    `nudge_failed` alert;
+    alert (`max_nudges_exceeded`) — but only once the deadline has passed (see "Nudge timing");
+    failed nudge records `failedSends`/`lastError` and sends one `nudge_failed` alert;
   - on `session.execution.failed` / `interrupted`: no auto-wake; assignment becomes
     `run_failed` / `run_interrupted` and one coordinator alert is recorded;
-  - deadline sweep expires overdue `open` assignments once and sends one `deadline_expired` alert;
+  - deadline sweep expires overdue `open` assignments once and sends one coordinator alert
+    (`deadline_expired`, or `max_nudges_exceeded` when the worker had already spent its nudge budget);
     it also reconciles `delivery_failed` assignments whose cancellation alert was never recorded
     (receipt persisted before the plugin stopped, alert state write failed, or an earlier version)
     with the same deduped `report_delivery_cancelled` alert — once per process, never retried
@@ -73,6 +74,7 @@ assignment/receipt design:
 | `statePath` | `string` | `~/.local/state/opencode/worker-reporting/state.json` | Shared JSON state file (same path `worker-session` uses via `WORKER_REPORT_STATE`). |
 | `graceMs` | `number` | `15000` | Wait after worker run end before nudging; also wait after nudge before escalation. |
 | `maxNudges` | `number` | `1` | Maximum nudges per open assignment before coordinator escalation. |
+| `minNudgeFraction` | `number` | `0.25` | Share of the assignment window (registered → deadline) that must elapse before the first nudge; `0` keeps the nudge at run end + grace (see "Nudge timing"). |
 | `sweepMs` | `number` | `5000` | Deadline sweep interval. |
 | `reconnectMs` | `number` | `5000` | Event-stream reconnect delay after stream end/error. |
 | `maxReportChars` | `number` | `20000` | Reject reports larger than this. |
@@ -80,7 +82,38 @@ assignment/receipt design:
 | `allowRotationSuccessors` | `boolean` | `false` | Accept a rotation successor of an allowed coordinator as allowed (see "Rotation successors"). |
 
 Invalid/missing options, unavailable plugin APIs, or a malformed existing state file make setup fail
-closed. Unknown options are rejected.
+closed. Unknown options are rejected. `minNudgeFraction` must be a number from `0` (inclusive) to
+below `1`.
+
+### Nudge timing
+
+A nudge considers only a worker that is **idle with no running children**, and never early in the
+assignment:
+
+1. **A share of the deadline first.** No nudge before `minNudgeFraction` (default 25 %) of the
+   assignment window — `createdAt` → `deadlineAt` — has elapsed, even when the worker is idle with
+   no children: a worker that goes idle early is usually between turns. The grace check is rescheduled
+   for that moment. `minNudgeFraction: 0` keeps the nudge at run end + `graceMs`.
+2. **No running children.** OpenCode links a subagent session to its parent by the session's
+   `parentID`. At each grace check the plugin asks the server, read-only through the SDK
+   (`ctx.session.list({ parentID: <worker> })`), for the worker's child sessions and treats the worker
+   as still working while any of them is busy: on OpenCode 2.7.0 `time.busy` is the start of the most
+   recent execution and persists after it ends, while `time.idle` is the end of the most recent
+   completed execution, so a child is busy while `busy > idle` (or has a start and no end). The check
+   is repeated every `graceMs` until the children are idle, the worker reports, or the deadline sweep
+   expires the assignment. When the parent link cannot be read — no `session.list` in the plugin
+   context, a failed lookup, or an unexpected response — the plugin falls back to the plain grace
+   timing and logs `child_sessions_unreadable` with the reason. A deferred nudge is logged as
+   `nudge_deferred` (`reason=deadline_share` or `reason=busy_children`).
+3. **No escalation before the deadline.** Once `maxNudges` nudges are spent, `max_nudges_exceeded` is
+   raised only after `deadlineAt` has passed. At the deadline the assignment expires (`expired`) with
+   exactly one coordinator alert: `max_nudges_exceeded` when the worker had spent its nudge budget and
+   still has not reported, `deadline_expired` otherwise (deduped by reason, whether the grace path or
+   the sweep reaches the deadline first).
+
+A worker that reports at any point closes the assignment as before: the grace timer is cleared and
+no nudge or escalation follows. Shadow mode simulates the same chain (`shadow_would_nudge`, then
+`shadow_would_escalate` at the deadline) without sending anything.
 
 ### Rotation successors
 
@@ -115,7 +148,7 @@ status are persisted. Errors are sanitized/truncated and common secret patterns 
 ## Tests and verification
 
 ```bash
-bun test                              # 64 unit/integration tests
+bun test                              # 76 unit/integration tests
 bun build src/index.ts --target=bun --no-bundle --outfile=/tmp/opencode/worker-reporting-build.js
 bash scripts/isolated-load.sh         # temp OpenCode server; checks /api/plugin active
 ```
@@ -129,7 +162,11 @@ fail-closed refusals), cancellation-alert reconciliation in the sweep and restor
 record lost to a failed state write, grace/nudge/escalation/no-loop, report-before/after-grace
 suppression, duplicate end events, failed/interrupted no auto-wake, two-worker isolation, deadline
 sweep, shadow mode, reload reconciliation, status filtering/overdue/failed sends, and stream failure
-reconnect/health.
+reconnect/health. Nudge timing: a worker whose subagent child is busy is not nudged and is nudged
+once the child is idle, the default deadline share defers the first nudge, `minNudgeFraction: 0`
+keeps the old timing, no escalation before the deadline and one after it, the deadline sweep's
+reason once nudges were spent, a report closing a deferred assignment, and the logged fallback when
+the parent link is unreadable (no `session.list`, or a failing one).
 
 ## Limits
 

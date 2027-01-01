@@ -63,6 +63,32 @@ hops up; a sixth hop is refused). Every failed lookup, thrown error, missing/mal
 cycle, or depth overflow fails closed; without a `session.get` API in the plugin context, lineage
 never applies and only the allowlist does.
 
+# Nudge timing
+
+The grace handler (`handleGrace`, run at run end + `graceMs` and after every nudge or deferral)
+nudges only a worker that is idle with no running children, and escalates only at the deadline:
+
+- **Deadline share.** `nudgeNotBefore` is `createdAt + minNudgeFraction × (deadlineAt − createdAt)`
+  (default share 0.25). A grace check before that moment logs `nudge_deferred reason=deadline_share`
+  and reschedules itself for the mark; share 0 never defers.
+- **Subagent children.** OpenCode links a subagent session to its parent with `parentID`. The
+  handler calls `ctx.session.list({ parentID: worker })` read-only and counts the busy children
+  (`isSessionBusy`: `time.busy > time.idle`, or a `busy` start without an `idle` end; archived
+  sessions never count). A busy child defers the nudge (`nudge_deferred reason=busy_children`) and
+  the check repeats every `graceMs` until the children are idle, the worker reports, or the sweep
+  expires the assignment. Without `session.list`, on a failed lookup, or on an unexpected response
+  shape the handler logs `child_sessions_unreadable` with the reason and falls back to the plain
+  grace timing.
+- **Escalation at the deadline.** With the nudge budget spent and the report missing, the handler
+  reschedules for `deadlineAt` instead of alerting; `expireOverdue` (shared with the sweep) then
+  expires the assignment and raises one alert: `max_nudges_exceeded` when the budget was spent,
+  `deadline_expired` otherwise. The alert dedupes by reason, so the grace path and the sweep
+  reaching the deadline produce one alert, not two.
+
+Shadow mode runs the same chain in memory (`shadowProgress`): `shadow_would_nudge` once the gates
+pass, `shadow_would_escalate` at the deadline, and the sweep's `shadow_would_alert` uses the same
+reason rule.
+
 # Boundaries
 
 - Report text is sent to the registered coordinator but not stored in state/logs (only hash/length/receipt metadata).
